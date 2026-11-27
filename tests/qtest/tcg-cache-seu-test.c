@@ -6,6 +6,9 @@
 #define TCG_CACHE_TEST
 #include "accel/tcg/cache-sim.h"
 #include "libqtest.h"
+#include "migration/savevm.h"
+#include "qemu/bitops.h"
+#include "qemu/bswap.h"
 #include "qemu/units.h"
 #include <glib/gstdio.h>
 #include "qobject/qdict.h"
@@ -549,8 +552,523 @@ static void test_cache_maintenance_abort(void)
     qtest_quit(qts);
 }
 
+typedef struct ProfileGeometry {
+    const char *options;
+    unsigned l2_size;
+    unsigned l3_size;
+} ProfileGeometry;
+
+static void test_profile_geometry(const void *opaque)
+{
+    const ProfileGeometry *profile = opaque;
+    QTestState *qts = start_guest(true, profile->options);
+    GuestCode code = { qts, CODE };
+    const unsigned selectors[] = { 0, 1, 2, 4 };
+    const unsigned sizes[] = { 32 * KiB, 32 * KiB, profile->l2_size,
+                               profile->l3_size };
+    const unsigned ways[] = { 4, 2, 16, 16 };
+    const unsigned flags[] = { 7, 2, 7, 7 };
+    uint64_t clidr;
+
+    mov(&code, 20, MAILBOX);
+    insn(&code, 0xd5390020); /* mrs x0, clidr_el1 */
+    insn(&code, STR_X(0, 20, RESULT - MAILBOX));
+    for (unsigned i = 0; i < ARRAY_SIZE(selectors); i++) {
+        mov(&code, 0, selectors[i]);
+        insn(&code, 0xd51a0000); /* msr csselr_el1, x0 */
+        insn(&code, ARM_ISB);
+        insn(&code, 0xd5390000); /* mrs x0, ccsidr_el1 */
+        insn(&code, STR_X(0, 20, AUX - MAILBOX + i * sizeof(uint64_t)));
+    }
+
+    enable_mmu_and_caches(&code, SCTLR_M | SCTLR_C);
+    mov(&code, 20, NC_ALIAS + (MAILBOX - RAM_BASE));
+    mov(&code, 21, DATA);
+    mov(&code, 7, WRITE_VALUE);
+    insn(&code, STR_X(7, 21, 0));
+    if (!profile->l3_size) {
+        /* Level=2 with the same Set/Way bits as the resident L2 line. */
+        mov(&code, 0, (2 << 1) | (DATA % (profile->l2_size / ways[2])));
+        insn(&code, 0xd5087e40); /* dc cisw, x0 */
+    }
+    guest_pause(&code, 1);
+    insn(&code, ARM_LOOP);
+
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    wait_mailbox(qts, MAILBOX, 1);
+    clidr = qtest_readq(qts, RESULT);
+    g_assert_cmpuint(extract32(clidr, 6, 3), ==, profile->l3_size ? 4 : 0);
+    g_assert_cmpuint(extract32(clidr, 24, 3), ==, profile->l3_size ? 3 : 2);
+    for (unsigned i = 0; i < ARRAY_SIZE(selectors); i++) {
+        uint64_t ccsidr = qtest_readq(qts, AUX + i * sizeof(ccsidr));
+
+        if (!sizes[i]) {
+            g_assert_cmphex(ccsidr, ==, 0);
+            continue;
+        }
+        g_assert_cmpuint(16u << extract32(ccsidr, 0, 3), ==,
+                         TCG_CACHE_LINE_SIZE);
+        g_assert_cmpuint(extract32(ccsidr, 3, 10) + 1, ==, ways[i]);
+        g_assert_cmpuint(extract32(ccsidr, 13, 15) + 1, ==,
+                         sizes[i] / (ways[i] * TCG_CACHE_LINE_SIZE));
+        g_assert_cmpuint(extract32(ccsidr, 28, 4), ==, flags[i]);
+    }
+    check_line(qts, DATA, "l2 valid=1");
+    if (!profile->l3_size) {
+        g_autoptr(QDict) reply = qtest_qmp_assert_failure_ref(qts,
+            "{'execute':'x-cache-inject-bitflip','arguments':{"
+            "'cache':'l3','paddr':%" PRIu64 ",'byte':0,'bit':0}}", DATA);
+
+        g_assert_nonnull(strstr(qdict_get_str(reply, "desc"),
+                                "Cache 'l3' is disabled"));
+    }
+    qtest_quit(qts);
+}
+
+static void test_invalid_profile_geometry(const void *opaque)
+{
+    const char *options = opaque;
+    const char *binary = g_getenv("QTEST_QEMU_BINARY");
+    g_autofree char *accel = g_strdup_printf("tcg,cache-sim=on,%s", options);
+    g_autofree char *directory = g_dir_make_tmp("tcg-cache-invalid-XXXXXX",
+                                               NULL);
+    g_autofree char *incoming = NULL;
+    g_autofree char *stderr_text = NULL;
+    const char *args[] = {
+        binary, "-machine", "virt", "-cpu", "cortex-a53", "-smp", "1",
+        "-accel", accel, "-display", "none", "-nodefaults", "-incoming", NULL,
+        NULL,
+    };
+    int status;
+
+    /*
+     * A missing migration file makes the process exit even if realization
+     * mistakenly accepts the cache properties.
+     */
+    g_assert_nonnull(directory);
+    incoming = g_strdup_printf("file:%s/missing", directory);
+    args[ARRAY_SIZE(args) - 2] = incoming;
+    g_assert_true(g_spawn_sync(NULL, (char **)args, NULL, G_SPAWN_SEARCH_PATH,
+                               NULL, NULL, NULL, &stderr_text, &status, NULL));
+    g_assert_false(g_spawn_check_exit_status(status, NULL));
+    g_assert_nonnull(strstr(stderr_text, strstr(options, "seu-target") ?
+                            "SEU target 'l3' is disabled" :
+                            "Invalid geometry for the l3 cache"));
+    g_assert_cmpint(g_rmdir(directory), ==, 0);
+}
+
+static void test_l3_maintenance(void)
+{
+    QTestState *qts = start_guest(true, ",cache-profile=d2000,l2-sets=1,"
+                                       "l2-ways=1,l3-sets=16,l3-ways=1");
+    GuestCode code = { qts, CODE };
+    const uint64_t conflict = DATA + TCG_CACHE_LINE_SIZE;
+
+    enable_mmu_and_caches(&code, SCTLR_M | SCTLR_C);
+    mov(&code, 20, NC_ALIAS + (MAILBOX - RAM_BASE));
+    insn(&code, STR_X(31, 20, 0)); /* warm the mailbox translation */
+    mov(&code, 21, DATA);
+    mov(&code, 22, 1 << 1); /* L2, set=way=0 */
+    mov(&code, 23, (2 << 1) | (DATA % (16 * TCG_CACHE_LINE_SIZE)));
+    mov(&code, 7, WRITE_VALUE);
+
+    insn(&code, STR_X(7, 21, 0));
+    guest_pause(&code, 1);
+    insn(&code, 0xd50b7b35); /* dc cvau, x21 */
+    guest_pause(&code, 2);
+    insn(&code, 0xd50b7a35); /* dc cvac, x21 */
+    guest_pause(&code, 3);
+    insn(&code, STR_X(7, 21, 0));
+    insn(&code, 0xd50b7e35); /* dc civac, x21 */
+    guest_pause(&code, 4);
+
+    insn(&code, STR_X(7, 21, 0));
+    guest_pause(&code, 5);
+    insn(&code, 0xd5087e56); /* dc cisw, x22 */
+    guest_pause(&code, 6);
+    insn(&code, 0xd5087e57); /* dc cisw, x23 */
+    guest_pause(&code, 7);
+
+    insn(&code, STR_X(7, 21, 0));
+    guest_pause(&code, 8);
+    insn(&code, 0xd5087656); /* dc isw, x22 */
+    guest_pause(&code, 9);
+
+    insn(&code, STR_X(7, 21, 0));
+    insn(&code, 0xd50b7b35); /* dc cvau, x21 */
+    insn(&code, 0xd5087a56); /* dc csw, x22 */
+    guest_pause(&code, 10);
+    insn(&code, 0xd5087657); /* dc isw, x23 */
+    guest_pause(&code, 11);
+
+    insn(&code, STR_X(7, 21, 0));
+    guest_pause(&code, 12);
+    insn(&code, LDR_X(31, 21, conflict - DATA));
+    guest_pause(&code, 13);
+    insn(&code, ARM_LOOP);
+
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    wait_mailbox(qts, MAILBOX, 1);
+    assert_cache_flip(qts, "l1d", DATA, 0, 0);
+    next_stage(qts, 2);
+    check_line(qts, DATA, "l2 valid=1 dirty=1 has-seu=1 data=3512");
+    check_line(qts, DATA, "l3 valid=1 dirty=0 has-seu=0 data=0000");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, 0);
+    next_stage(qts, 3);
+    check_line(qts, DATA, "l1d valid=1 dirty=0");
+    check_line(qts, DATA, "l2 valid=1 dirty=0");
+    check_line(qts, DATA, "l3 valid=1 dirty=0 has-seu=1 data=3512");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, WRITE_VALUE ^ 1);
+    next_stage(qts, 4);
+    check_line(qts, DATA, "l1d valid=0");
+    check_line(qts, DATA, "l2 valid=0");
+    check_line(qts, DATA, "l3 valid=0");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, WRITE_VALUE);
+
+    next_stage(qts, 5);
+    assert_cache_flip(qts, "l1d", DATA, 0, 0);
+    next_stage(qts, 6);
+    check_line(qts, DATA, "l1d valid=0");
+    check_line(qts, DATA, "l2 valid=0");
+    check_line(qts, DATA, "l3 valid=1 dirty=1 has-seu=1 data=3512");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, WRITE_VALUE);
+    next_stage(qts, 7);
+    check_line(qts, DATA, "l3 valid=0");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, WRITE_VALUE ^ 1);
+
+    next_stage(qts, 8);
+    assert_cache_flip(qts, "l1d", DATA, 0, 1);
+    next_stage(qts, 9);
+    check_line(qts, DATA, "l1d valid=0");
+    check_line(qts, DATA, "l2 valid=0");
+    check_line(qts, DATA, "l3 valid=1 dirty=0 has-seu=0 data=3512");
+
+    next_stage(qts, 10);
+    check_line(qts, DATA, "l3 valid=1 dirty=1");
+    next_stage(qts, 11);
+    check_line(qts, DATA, "l3 valid=0");
+    check_line(qts, DATA, "l2 valid=1");
+    check_line(qts, DATA, "l1d valid=1");
+    g_assert_cmpuint(qtest_readq(qts, DATA), ==, WRITE_VALUE ^ 1);
+
+    next_stage(qts, 12);
+    assert_cache_flip(qts, "l1d", DATA, 0, 1);
+    next_stage(qts, 13);
+    check_line(qts, DATA, "l1d valid=0");
+    check_line(qts, DATA, "l2 valid=0");
+    check_line(qts, DATA, "l3 valid=1 dirty=1 has-seu=1 data=3612");
+    check_line(qts, conflict, "l1d valid=1");
+    qtest_quit(qts);
+}
+
+static void wait_migration(QTestState *qts, const char *expected_error)
+{
+    gint64 deadline = g_get_monotonic_time() + 10 * G_TIME_SPAN_SECOND;
+
+    for (;;) {
+        g_autoptr(QDict) reply = qtest_qmp(qts, "{'execute':'query-migrate'}");
+        QDict *result = qdict_get_qdict(reply, "return");
+        const char *status = qdict_get_try_str(result, "status");
+
+        if (g_strcmp0(status, "completed") == 0) {
+            g_assert_null(expected_error);
+            return;
+        }
+        if (g_strcmp0(status, "failed") == 0) {
+            const char *error = qdict_get_str(result, "error-desc");
+
+            g_test_message("%s", error);
+            g_assert_nonnull(expected_error);
+            g_assert_nonnull(strstr(error, expected_error));
+            return;
+        }
+        g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+        g_usleep(1000);
+    }
+}
+
+static void migrate_cache(QTestState *qts, const char *file)
+{
+    g_autofree char *uri = g_strdup_printf("file:%s", file);
+
+    qtest_qmp_assert_success(qts, "{'execute':'stop'}");
+    qtest_qmp_assert_success(qts,
+        "{'execute':'migrate','arguments':{'uri':%s}}", uri);
+    wait_migration(qts, NULL);
+}
+
+static QTestState *restore_cache(const char *options, const char *file,
+                                 const char *expected_error)
+{
+    QTestState *qts = start_guest_with_options(true, options,
+                                              "-incoming defer");
+    g_autofree char *uri = g_strdup_printf("file:%s", file);
+
+    qtest_qmp_assert_success(qts, "{'execute':'migrate-incoming',"
+        "'arguments':{'uri':%s,'exit-on-error':false}}", uri);
+    wait_migration(qts, expected_error);
+    return qts;
+}
+
+static void check_next_evictions(QTestState *qts, uint64_t base,
+                                 unsigned stride)
+{
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    next_stage(qts, 2);
+    check_line(qts, base + stride, "l2 valid=0");
+    check_line(qts, base + 2 * stride, "l2 valid=1");
+    check_line(qts, base + 3 * stride, "l2 valid=1");
+    next_stage(qts, 3);
+    check_line(qts, base + 2 * stride, "l2 valid=0");
+    check_line(qts, base + 3 * stride, "l2 valid=1");
+    check_line(qts, base + 4 * stride, "l2 valid=1");
+}
+
+static void test_l3_migration(void)
+{
+    const char *geometry = ",l2-sets=2,l2-ways=2,l3-sets=16,l3-ways=1";
+    /* Keep the test lines in L2 set 1 and distinct L3 sets away from ROOT. */
+    const uint64_t base = DATA + TCG_CACHE_LINE_SIZE;
+    const unsigned stride = 2 * TCG_CACHE_LINE_SIZE;
+    g_autofree char *options = g_strconcat(",cache-profile=d2000", geometry,
+                                          NULL);
+    g_autofree char *file = NULL;
+    g_autofree char *warm = NULL;
+    QTestState *qts = start_guest(true, options);
+    GuestCode code = { qts, CODE };
+    int fd = g_file_open_tmp("tcg-cache-l3-migration-XXXXXX", &file, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    enable_mmu_and_caches(&code, SCTLR_M | SCTLR_C);
+    mov(&code, 20, NC_ALIAS + (MAILBOX - RAM_BASE));
+    insn(&code, STR_X(31, 20, 0)); /* warm the mailbox translation */
+    mov(&code, 21, base);
+    for (unsigned i = 0; i < 3; i++) {
+        insn(&code, LDR_X(31, 21, i * stride));
+    }
+    guest_pause(&code, 1);
+    insn(&code, LDR_X(31, 21, 3 * stride));
+    guest_pause(&code, 2);
+    insn(&code, LDR_X(31, 21, 4 * stride));
+    guest_pause(&code, 3);
+    insn(&code, ARM_LOOP);
+
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    wait_mailbox(qts, MAILBOX, 1);
+    check_line(qts, base, "l2 valid=0");
+    assert_cache_flip(qts, "l3", base, 0, 0);
+    warm = query_line(qts, base);
+    migrate_cache(qts, file);
+    check_next_evictions(qts, base, stride);
+    qtest_quit(qts);
+
+    qts = restore_cache(options, file, NULL);
+    check_line(qts, base, warm);
+    check_next_evictions(qts, base, stride);
+    qtest_quit(qts);
+
+    qts = restore_cache(geometry, file,
+                        "post load hook failed for: tcg-cache-sim");
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(file), ==, 0);
+}
+
+enum {
+    V1_GENERATION = 43,
+    V1_INSNS = 41,
+    V1_PC_HITS = 29,
+    V1_INJECTIONS = 13,
+};
+
+static const struct {
+    const char *name;
+    unsigned sets;
+    unsigned ways;
+    unsigned hits;
+    unsigned misses;
+    unsigned evictions;
+    unsigned writebacks;
+    unsigned flips;
+} v1_banks[] = {
+    { "l1d", 2, 2, 1, 2, 3, 4, 5 },
+    { "l1i", 1, 1, 6, 7, 8, 0, 9 },
+    { "l2",  1, 1, 10, 11, 12, 13, 14 },
+};
+
+static void append_v1_line(GByteArray *body, uint64_t paddr, uint64_t lru_gen,
+                           uint64_t code_gen, bool flipped)
+{
+    const uint64_t tags[] = {
+        cpu_to_be64(paddr), cpu_to_be64(lru_gen), cpu_to_be64(code_gen),
+    };
+    const uint32_t asidx = 0;
+    const uint8_t flags[] = { paddr != 0, flipped, flipped }; /* V, D, SEU */
+    uint8_t data[TCG_CACHE_LINE_SIZE] = { 0 };
+
+    if (flipped) {
+        stq_le_p(data, WRITE_VALUE ^ 1);
+    }
+    g_byte_array_append(body, (const uint8_t *)tags, sizeof(tags));
+    g_byte_array_append(body, (const uint8_t *)&asidx, sizeof(asidx));
+    g_byte_array_append(body, flags, sizeof(flags));
+    g_byte_array_append(body, data, sizeof(data));
+}
+
+/* Replace the cache section body and preserve the surrounding stream. */
+static void make_cache_stream_v1(const char *file)
+{
+    static const char id[] = "tcg-cache-sim";
+    const size_t section_id_offset = 1;
+    const size_t name_length_offset = section_id_offset + sizeof(uint32_t);
+    const size_t name_offset = name_length_offset + 1;
+    const size_t version_offset = name_offset + sizeof(id) - 1 +
+                                  sizeof(uint32_t);
+    const size_t header_size = version_offset + sizeof(uint32_t);
+    const uint64_t globals[] = {
+        cpu_to_be64(V1_GENERATION),
+        cpu_to_be64(V1_INSNS),
+        cpu_to_be64(V1_PC_HITS),
+        cpu_to_be64(UINT64_MAX), /* counted_pc when the PC trigger is unset */
+        cpu_to_be64(V1_INJECTIONS),
+    };
+    const uint8_t retry_insn = 1;
+    const uint64_t legacy_retry_pc = cpu_to_be64(CODE);
+    /* v2 adds the empty L3 bank header, PRNG state, and two policy flags. */
+    const size_t v2_suffix = 2 * sizeof(uint32_t) + 6 * sizeof(uint64_t) + 2;
+    g_autoptr(GByteArray) body = g_byte_array_new();
+    g_autofree char *contents = NULL;
+    gsize length;
+    size_t footer_offset;
+
+    g_byte_array_append(body, (const uint8_t *)globals, sizeof(globals));
+    g_byte_array_append(body, &retry_insn, sizeof(retry_insn));
+    g_byte_array_append(body, (const uint8_t *)&legacy_retry_pc,
+                        sizeof(legacy_retry_pc));
+    for (size_t i = 0; i < ARRAY_SIZE(v1_banks); i++) {
+        const uint32_t geometry[] = {
+            cpu_to_be32(v1_banks[i].sets), cpu_to_be32(v1_banks[i].ways),
+        };
+        const uint64_t counters[] = {
+            cpu_to_be64(v1_banks[i].hits),
+            cpu_to_be64(v1_banks[i].misses),
+            cpu_to_be64(v1_banks[i].evictions),
+            cpu_to_be64(v1_banks[i].writebacks),
+            cpu_to_be64(v1_banks[i].flips),
+        };
+
+        g_byte_array_append(body, (const uint8_t *)geometry, sizeof(geometry));
+        g_byte_array_append(body, (const uint8_t *)counters, sizeof(counters));
+        if (i == TCG_CACHE_L1D) {
+            /* Set 0 stays free for post-migration PTW of ROOT (0x40008000). */
+            append_v1_line(body, 0, 0, 0, false);
+            append_v1_line(body, 0, 0, 0, false);
+            /* Set 1: line0 is newer by LRU but older by code generation. */
+            append_v1_line(body, DATA + TCG_CACHE_LINE_SIZE, 31, 11, true);
+            append_v1_line(body, DATA + 3 * TCG_CACHE_LINE_SIZE, 21, 21, false);
+        } else {
+            append_v1_line(body, 0, 0, 0, false);
+        }
+    }
+
+    footer_offset = header_size + body->len + v2_suffix;
+    g_assert_true(g_file_get_contents(file, &contents, &length, NULL));
+    for (size_t i = 0; i + footer_offset + name_length_offset <= length; i++) {
+        uint8_t *section = (uint8_t *)contents + i;
+        uint8_t *footer = section + footer_offset;
+
+        if (section[0] != QEMU_VM_SECTION_FULL ||
+            section[name_length_offset] != sizeof(id) - 1 ||
+            memcmp(section + name_offset, id, sizeof(id) - 1)) {
+            continue;
+        }
+        g_assert_cmpuint(ldl_be_p(section + version_offset), ==, 2);
+        g_assert_cmpuint(footer[0], ==, QEMU_VM_SECTION_FOOTER);
+        g_assert_cmphex(ldl_be_p(footer + section_id_offset), ==,
+                         ldl_be_p(section + section_id_offset));
+        stl_be_p(section + version_offset, 1);
+        memcpy(section + header_size, body->data, body->len);
+        memmove(footer - v2_suffix, footer, length - (i + footer_offset));
+        g_assert_true(g_file_set_contents(file, contents, length - v2_suffix,
+                                           NULL));
+        return;
+    }
+    g_error("Cache VMState section missing from migration stream");
+}
+
+static void test_v1_cache_migration(void)
+{
+    const char *geometry = ",l1d-sets=2,l1d-ways=2,l1i-sets=1,l1i-ways=1,"
+                           "l2-sets=1,l2-ways=1";
+    const uint64_t line0 = DATA + TCG_CACHE_LINE_SIZE;
+    const uint64_t line1 = DATA + 3 * TCG_CACHE_LINE_SIZE;
+    g_autofree char *file = NULL;
+    g_autoptr(QDict) reply = NULL;
+    g_autofree char *expected = NULL;
+    const char *stats;
+    QTestState *qts = start_guest(true, geometry);
+    GuestCode code = { qts, CODE };
+    int fd = g_file_open_tmp("tcg-cache-v1-migration-XXXXXX", &file, NULL);
+
+    g_assert_cmpint(fd, >=, 0);
+    close(fd);
+    enable_mmu_and_caches(&code, SCTLR_M | SCTLR_C);
+    mov(&code, 20, NC_ALIAS + (MAILBOX - RAM_BASE));
+    insn(&code, STR_X(31, 20, 0)); /* warm the mailbox translation */
+    mov(&code, 21, line0);
+    guest_pause(&code, 1);
+    insn(&code, LDR_X(7, 21, 4 * TCG_CACHE_LINE_SIZE)); /* L1D set-1 conflict */
+    guest_pause(&code, 2);
+    insn(&code, 0xd50b7a35); /* dc cvac, x21 */
+    guest_pause(&code, 3);
+    insn(&code, ARM_LOOP);
+
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    wait_mailbox(qts, MAILBOX, 1);
+    migrate_cache(qts, file);
+    qtest_quit(qts);
+    make_cache_stream_v1(file);
+
+    qts = restore_cache(geometry, file, NULL);
+    reply = qtest_qmp_assert_success_ref(qts, "{'execute':'x-query-cache'}");
+    stats = qdict_get_str(reply, "human-readable-text");
+    /* The legacy retry flag causes post-load to subtract one instruction. */
+    expected = g_strdup_printf("insns=%u injections=%u\n",
+                               V1_INSNS - 1, V1_INJECTIONS);
+    g_assert_true(g_str_has_prefix(stats, expected));
+    for (size_t i = 0; i < ARRAY_SIZE(v1_banks); i++) {
+        g_autofree char *bank = g_strdup_printf(
+            "%s sets=%u ways=%u line-size=%d hits=%u misses=%u evictions=%u "
+            "writebacks=%u flips=%u\n",
+            v1_banks[i].name, v1_banks[i].sets, v1_banks[i].ways,
+            TCG_CACHE_LINE_SIZE, v1_banks[i].hits, v1_banks[i].misses,
+            v1_banks[i].evictions, v1_banks[i].writebacks, v1_banks[i].flips);
+
+        g_assert_nonnull(strstr(stats, bank));
+    }
+    check_line(qts, line0, "l1d valid=1 dirty=1 has-seu=1 data=3512");
+    check_line(qts, line1, "l1d valid=1 dirty=0 has-seu=0 data=0000");
+    qtest_qmp_assert_success(qts, "{'execute':'cont'}");
+    next_stage(qts, 2);
+    check_line(qts, line1, "l1d valid=0");
+    check_line(qts, line0, "l1d valid=1 dirty=1 has-seu=1 data=3512");
+    g_assert_cmpuint(qtest_readq(qts, line0), ==, 0);
+    next_stage(qts, 3);
+    g_assert_cmpuint(qtest_readq(qts, line0), ==, WRITE_VALUE ^ 1);
+    qtest_quit(qts);
+    g_assert_cmpint(g_unlink(file), ==, 0);
+}
+
 int main(int argc, char **argv)
 {
+    static const ProfileGeometry d2000 = {
+        ",cache-profile=d2000", 2 * MiB, 4 * MiB,
+    };
+    static const ProfileGeometry a53 = { ",l2-sets=0", 1 * MiB, 0 };
+    static const ProfileGeometry d2000_no_l3 = {
+        ",cache-profile=d2000,l3-sets=0,l3-ways=0", 2 * MiB, 0,
+    };
+
     g_test_init(&argc, &argv, NULL);
 
     qtest_add_data_func("/tcg-cache/geometry/off", GUINT_TO_POINTER(1),
@@ -571,6 +1089,30 @@ int main(int argc, char **argv)
                         test_mmio_retry);
     qtest_add_func("/tcg-cache/cache-maintenance-abort",
                    test_cache_maintenance_abort);
+
+    qtest_add_data_func("/tcg-cache/profile/d2000", &d2000,
+                        test_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/a53-zero-override", &a53,
+                        test_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/d2000-no-l3", &d2000_no_l3,
+                        test_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/disabled-seu-target",
+                        "seu-target=l3",
+                        test_invalid_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/partial-l3-a53", "l3-sets=16",
+                        test_invalid_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/partial-l3-d2000",
+                        "cache-profile=d2000,l3-sets=0",
+                        test_invalid_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/max-l3-sets",
+                        "cache-profile=d2000,l3-sets=18446744073709551615",
+                        test_invalid_profile_geometry);
+    qtest_add_data_func("/tcg-cache/profile/negative-l3-ways",
+                        "cache-profile=d2000,l3-ways=-1",
+                        test_invalid_profile_geometry);
+    qtest_add_func("/tcg-cache/l3/maintenance", test_l3_maintenance);
+    qtest_add_func("/tcg-cache/l3/migration", test_l3_migration);
+    qtest_add_func("/tcg-cache/v1/migration", test_v1_cache_migration);
 
     return g_test_run();
 }

@@ -1869,20 +1869,32 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
             return;
         }
         for (size_t i = 0; i < ARRAY_SIZE(geometry); i++) {
-            uint64_t id = GET_IDREG_DEMUX(isar, CCSIDR_EL1, i);
-            unsigned line = 16 << FIELD_EX64(id, CCSIDR_EL1, LINESIZE);
-            uint64_t ways = FIELD_EX64(id, CCSIDR_EL1, ASSOCIATIVITY) + 1;
-            uint64_t sets = FIELD_EX64(id, CCSIDR_EL1, NUMSETS) + 1;
+            unsigned index = arm_cache_ccsidr_index(i);
+            unsigned line = TCG_CACHE_LINE_SIZE;
+            uint64_t ways = 0;
+            uint64_t sets = 0;
             uint64_t max_ways = R_CCSIDR_EL1_ASSOCIATIVITY_LENGTH;
             uint64_t max_sets = R_CCSIDR_EL1_NUMSETS_LENGTH;
-            unsigned ccsidr_flags = extract64(id, 28, 4);
+            unsigned ccsidr_flags = 7; /* WB, RA, WA */
 
-            assert(line == TCG_CACHE_LINE_SIZE);
-            if (i == TCG_CACHE_L1I && ways == 1) {
-                ways *= 2;
-                sets /= 2;
+            if (i != TCG_CACHE_L3) {
+                uint64_t id = GET_IDREG_DEMUX(isar, CCSIDR_EL1, index);
+
+                assert((16 << FIELD_EX64(id, CCSIDR_EL1, LINESIZE)) == line);
+                ways = FIELD_EX64(id, CCSIDR_EL1, ASSOCIATIVITY) + 1;
+                sets = FIELD_EX64(id, CCSIDR_EL1, NUMSETS) + 1;
+                ccsidr_flags = extract64(id, 28, 4);
+                if (i == TCG_CACHE_L1I && ways == 1) {
+                    ways *= 2;
+                    sets /= 2;
+                }
             }
+            tcg_cache_profile_defaults(i, &sets, &ways);
             tcg_cache_geometry_override(i, &sets, &ways);
+            if (i == TCG_CACHE_L3 && !sets && !ways) {
+                geometry[i] = (TCGCacheGeometry){ 0 };
+                continue;
+            }
             if (!is_power_of_2(sets) || !is_power_of_2(ways) ||
                 sets > (1ull << max_sets) || ways > (1ull << max_ways) ||
                 sets * ways * line > UINT_MAX) {
@@ -1891,9 +1903,16 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
                 return;
             }
             geometry[i] = (TCGCacheGeometry){ sets, ways };
-            SET_IDREG_DEMUX(isar, CCSIDR_EL1, i,
+            SET_IDREG_DEMUX(isar, CCSIDR_EL1, index,
                             make_ccsidr(CCSIDR_FORMAT_LEGACY, ways, line,
                                         sets * ways * line, ccsidr_flags));
+        }
+        if (geometry[TCG_CACHE_L3].sets) {
+            uint64_t clidr = GET_IDREG(isar, CLIDR);
+
+            clidr = FIELD_DP64(clidr, CLIDR_EL1, CTYPE3, 4); /* Unified */
+            clidr = FIELD_DP64(clidr, CLIDR_EL1, LOC, 3);
+            SET_IDREG(isar, CLIDR, clidr);
         }
         if (!tcg_cache_init(cs, geometry, errp)) {
             return;

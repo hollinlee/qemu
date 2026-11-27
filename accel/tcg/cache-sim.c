@@ -18,9 +18,12 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/rcu.h"
+#include "qemu/units.h"
 #include "system/memory.h"
 #include "system/physmem.h"
 #endif
+
+#define TCG_CACHE_PRNG_SEED UINT64_C(0x9e3779b97f4a7c15)
 
 typedef struct CacheLine {
     uint64_t paddr;
@@ -53,6 +56,11 @@ typedef struct CacheSim {
     uint64_t pc_hits;
     uint64_t counted_pc;
     uint64_t injections;
+    uint64_t prng_state;
+    bool l2_inclusive_l1d;
+    bool l2_pseudo_random;
+    bool restored_l2_inclusive_l1d;
+    bool restored_l2_pseudo_random;
     bool armed;
     bool retry_insn;
     CPUState *cpu;
@@ -73,10 +81,19 @@ static CacheLine *cache_set(CacheBank *bank, hwaddr base)
     return bank->lines + set * bank->geometry.ways;
 }
 
+static bool cache_bank_enabled(const CacheBank *bank)
+{
+    return bank->count > 0;
+}
+
 static CacheLine *cache_find(CacheBank *bank, hwaddr base, uint32_t asidx)
 {
-    CacheLine *set = cache_set(bank, base);
+    CacheLine *set;
 
+    if (!cache_bank_enabled(bank)) {
+        return NULL;
+    }
+    set = cache_set(bank, base);
     for (size_t i = 0; i < bank->geometry.ways; i++) {
         if (set[i].valid && set[i].paddr == base && set[i].asidx == asidx) {
             return &set[i];
@@ -101,31 +118,55 @@ static void cache_allocate(CacheSim *sim,
         bank->lines = g_new0(CacheLine, bank->count);
     }
     sim->pending = g_array_new(false, false, sizeof(uint64_t));
+    sim->prng_state = TCG_CACHE_PRNG_SEED;
+}
+
+static TCGCacheLevel cache_lower_level(const CacheSim *sim, TCGCacheLevel level)
+{
+    switch (level) {
+    case TCG_CACHE_L1D:
+    case TCG_CACHE_L1I:
+        return TCG_CACHE_L2;
+    case TCG_CACHE_L2:
+        if (cache_bank_enabled(&sim->banks[TCG_CACHE_L3])) {
+            return TCG_CACHE_L3;
+        }
+        break;
+    default:
+        break;
+    }
+    return TCG_CACHE_LEVELS; /* RAM */
 }
 
 static CacheLine *cache_get(CacheSim *sim, TCGCacheLevel level, hwaddr base,
                             uint32_t asidx, bool allocate);
 
+static void cache_merge_dirty(CacheLine *dest, const CacheLine *source)
+{
+    memcpy(dest->data, source->data, sizeof(dest->data));
+    dest->dirty = true;
+    dest->has_seu = source->has_seu;
+}
+
 static void cache_clean(CacheSim *sim, TCGCacheLevel level, CacheLine *line)
 {
     CacheBank *bank = &sim->banks[level];
+    TCGCacheLevel lower_level = cache_lower_level(sim, level);
 
     if (!line->dirty) {
         return;
     }
-    if (level == TCG_CACHE_L2) {
+    if (lower_level == TCG_CACHE_LEVELS) {
         if (!sim->backing(sim, line, line->data, true)) {
             return;
         }
     } else {
-        CacheLine *lower = cache_get(sim, TCG_CACHE_L2, line->paddr,
+        CacheLine *lower = cache_get(sim, lower_level, line->paddr,
                                      line->asidx, true);
         if (!lower) {
             return;
         }
-        memcpy(lower->data, line->data, sizeof(lower->data));
-        lower->dirty = true;
-        lower->has_seu = line->has_seu;
+        cache_merge_dirty(lower, line);
     }
     line->dirty = false;
     bank->writebacks++;
@@ -141,13 +182,74 @@ static void cache_drop(CacheSim *sim, TCGCacheLevel level, CacheLine *line)
     line->has_seu = false;
 }
 
+static CacheLine *cache_inclusive_child(CacheSim *sim, TCGCacheLevel level,
+                                        CacheLine *line, bool clean)
+{
+    CacheLine *child;
+
+    if (level != TCG_CACHE_L2 || !sim->l2_inclusive_l1d) {
+        return NULL;
+    }
+    child = cache_find(&sim->banks[TCG_CACHE_L1D], line->paddr, line->asidx);
+    if (clean && child && child->dirty) {
+        cache_merge_dirty(line, child);
+    }
+    return child;
+}
+
+static void cache_drop_inclusive_child(CacheSim *sim, CacheLine *child,
+                                       bool cleaned)
+{
+    if (child) {
+        if (cleaned && child->dirty) {
+            sim->banks[TCG_CACHE_L1D].writebacks++;
+        }
+        cache_drop(sim, TCG_CACHE_L1D, child);
+    }
+}
+
+static CacheLine *cache_pick_victim(CacheSim *sim, TCGCacheLevel level,
+                                    hwaddr base)
+{
+    CacheBank *bank = &sim->banks[level];
+    CacheLine *set = cache_set(bank, base);
+    CacheLine *victim = set;
+
+    for (size_t i = 0; i < bank->geometry.ways; i++) {
+        if (!set[i].valid) {
+            return &set[i];
+        }
+        if (set[i].lru_gen < victim->lru_gen) {
+            victim = &set[i];
+        }
+    }
+    if (level == TCG_CACHE_L2 && sim->l2_pseudo_random) {
+        uint64_t state = sim->prng_state;
+
+        /* xorshift64* */
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        sim->prng_state = state;
+        return &set[(state * UINT64_C(2685821657736338717)) %
+                    bank->geometry.ways];
+    }
+    return victim;
+}
+
 static CacheLine *cache_get(CacheSim *sim, TCGCacheLevel level, hwaddr base,
                             uint32_t asidx, bool allocate)
 {
     CacheBank *bank = &sim->banks[level];
-    CacheLine *line = cache_find(bank, base, asidx);
     CacheLine fresh = { .paddr = base, .asidx = asidx, .valid = true };
+    TCGCacheLevel lower_level = cache_lower_level(sim, level);
+    CacheLine *child = NULL;
+    CacheLine *line;
 
+    if (!cache_bank_enabled(bank)) {
+        return NULL;
+    }
+    line = cache_find(bank, base, asidx);
     if (line) {
         bank->hits++;
         line->lru_gen = ++sim->generation;
@@ -158,31 +260,22 @@ static CacheLine *cache_get(CacheSim *sim, TCGCacheLevel level, hwaddr base,
     }
     bank->misses++;
 
-    line = cache_set(bank, base);
-    for (size_t i = 0; i < bank->geometry.ways; i++) {
-        CacheLine *candidate = &cache_set(bank, base)[i];
-
-        if (!candidate->valid) {
-            line = candidate;
-            break;
-        }
-        if (candidate->lru_gen < line->lru_gen) {
-            line = candidate;
-        }
-    }
+    line = cache_pick_victim(sim, level, base);
     if (line->valid) {
+        /* Keep the dirty child until both writeback and fill succeed. */
+        child = cache_inclusive_child(sim, level, line, true);
         cache_clean(sim, level, line);
         if (line->dirty) {
             return NULL;
         }
     }
 
-    if (level == TCG_CACHE_L2) {
+    if (lower_level == TCG_CACHE_LEVELS) {
         if (!sim->backing(sim, &fresh, fresh.data, false)) {
             return NULL;
         }
     } else {
-        CacheLine *lower = cache_get(sim, TCG_CACHE_L2, base, asidx, true);
+        CacheLine *lower = cache_get(sim, lower_level, base, asidx, true);
 
         if (!lower) {
             return NULL;
@@ -193,6 +286,7 @@ static CacheLine *cache_get(CacheSim *sim, TCGCacheLevel level, hwaddr base,
     }
 
     if (line->valid) {
+        cache_drop_inclusive_child(sim, child, true);
         bank->evictions++;
         cache_drop(sim, level, line);
     }
@@ -215,7 +309,11 @@ static bool cache_transfer(CacheSim *sim, hwaddr paddr, uint32_t asidx,
         CacheLine *line = cache_get(sim, level, base, asidx, allocate);
 
         if (!line && level == TCG_CACHE_L1D && !allocate) {
-            line = cache_get(sim, TCG_CACHE_L2, base, asidx, false);
+            for (TCGCacheLevel lower = cache_lower_level(sim, level);
+                 !line && lower != TCG_CACHE_LEVELS;
+                 lower = cache_lower_level(sim, lower)) {
+                line = cache_get(sim, lower, base, asidx, false);
+            }
         }
         if (!line) {
             return false;
@@ -246,13 +344,68 @@ static void cache_flip_line(CacheSim *sim, TCGCacheLevel level, CacheLine *line,
     }
 }
 
+static bool cache_maintain_line(CacheSim *sim, TCGCacheLevel level,
+                                CacheLine *line, bool clean, bool invalidate)
+{
+    CacheLine *child = NULL;
+
+    if (!line || !line->valid) {
+        return true;
+    }
+    if (invalidate) {
+        child = cache_inclusive_child(sim, level, line, clean);
+    }
+    if (clean) {
+        cache_clean(sim, level, line);
+        if (line->dirty) {
+            return false;
+        }
+    }
+    if (invalidate) {
+        cache_drop_inclusive_child(sim, child, clean);
+        if (level == TCG_CACHE_L1I && !line->has_seu) {
+            cache_invalidate_code(sim, line);
+        }
+        cache_drop(sim, level, line);
+    }
+    return true;
+}
+
+static bool cache_maintain_all(CacheSim *sim, TCGCacheLevel level,
+                               bool clean, bool invalidate)
+{
+    CacheBank *bank = &sim->banks[level];
+    bool ok = true;
+
+    for (size_t i = 0; i < bank->count; i++) {
+        ok &= cache_maintain_line(sim, level, &bank->lines[i], clean,
+                                  invalidate);
+    }
+    return ok;
+}
+
+static void cache_reset_banks(CacheSim *sim)
+{
+    for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
+        CacheBank *bank = &sim->banks[i];
+
+        if (bank->count) {
+            memset(bank->lines, 0, bank->count * sizeof(*bank->lines));
+        }
+        bank->hits = bank->misses = bank->evictions = bank->writebacks = 0;
+        bank->flips = 0;
+    }
+    sim->prng_state = TCG_CACHE_PRNG_SEED;
+}
+
 #ifndef TCG_CACHE_UNIT_TEST
-static const char *const cache_names[] = { "l1d", "l1i", "l2" };
+static const char *const cache_names[] = { "l1d", "l1i", "l2", "l3" };
 
 bool tcg_cache_sim_active;
 static CacheSim cache;
 static TCGCacheConfig trigger;
 static TCGCacheLevel trigger_level;
+static bool d2000_profile;
 
 const char *tcg_cache_level_name(TCGCacheLevel level)
 {
@@ -273,6 +426,7 @@ bool tcg_cache_parse_level(const char *name, TCGCacheLevel *level, Error **errp)
 
 bool tcg_cache_configure(const TCGCacheConfig *config, Error **errp)
 {
+    const char *profile = config->profile ?: TCG_CACHE_DEFAULT_PROFILE;
     bool by_insn = config->insn != TCG_CACHE_SEU_UNSET;
     bool by_pc = config->pc != TCG_CACHE_SEU_UNSET;
     bool has_address = config->paddr != TCG_CACHE_SEU_UNSET;
@@ -292,19 +446,44 @@ bool tcg_cache_configure(const TCGCacheConfig *config, Error **errp)
         !tcg_cache_parse_level(config->target, &trigger_level, errp)) {
         return false;
     }
+    d2000_profile = strcmp(profile, "d2000") == 0;
+    if (!d2000_profile && strcmp(profile, TCG_CACHE_DEFAULT_PROFILE)) {
+        error_setg(errp, "Unknown TCG cache profile '%s'", profile);
+        return false;
+    }
     trigger = *config;
     trigger.target = NULL;
+    trigger.profile = NULL;
     tcg_cache_sim_active = config->enabled;
     return true;
+}
+
+void tcg_cache_profile_defaults(TCGCacheLevel level, uint64_t *sets,
+                                uint64_t *ways)
+{
+    static const struct {
+        unsigned size;
+        unsigned ways;
+    } d2000[TCG_CACHE_LEVELS] = {
+        [TCG_CACHE_L1D] = { 32 * KiB, 4 },
+        [TCG_CACHE_L1I] = { 32 * KiB, 2 },
+        [TCG_CACHE_L2] = { 2 * MiB, 16 },
+        [TCG_CACHE_L3] = { 4 * MiB, 16 },
+    };
+
+    if (d2000_profile) {
+        *ways = d2000[level].ways;
+        *sets = d2000[level].size / (TCG_CACHE_LINE_SIZE * *ways);
+    }
 }
 
 void tcg_cache_geometry_override(TCGCacheLevel level, uint64_t *sets,
                                  uint64_t *ways)
 {
-    if (trigger.sets[level]) {
+    if (level == TCG_CACHE_L3 ? trigger.l3_sets_set : trigger.sets[level]) {
         *sets = trigger.sets[level];
     }
-    if (trigger.ways[level]) {
+    if (level == TCG_CACHE_L3 ? trigger.l3_ways_set : trigger.ways[level]) {
         *ways = trigger.ways[level];
     }
 }
@@ -410,6 +589,8 @@ static int cache_pre_save(void *opaque)
     for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
         sim->banks[i].restored = sim->banks[i].geometry;
     }
+    sim->restored_l2_inclusive_l1d = sim->l2_inclusive_l1d;
+    sim->restored_l2_pseudo_random = sim->l2_pseudo_random;
     return 0;
 }
 
@@ -422,6 +603,18 @@ static bool cache_trigger_pending(const CacheSim *sim)
 static int cache_post_load(void *opaque, int version_id)
 {
     CacheSim *sim = opaque;
+
+    if (version_id == 1) {
+        if (cache_bank_enabled(&sim->banks[TCG_CACHE_L3]) ||
+            sim->l2_inclusive_l1d || sim->l2_pseudo_random) {
+            return -EINVAL;
+        }
+        sim->prng_state = TCG_CACHE_PRNG_SEED;
+    } else if (sim->restored_l2_inclusive_l1d != sim->l2_inclusive_l1d ||
+               sim->restored_l2_pseudo_random != sim->l2_pseudo_random ||
+               (sim->l2_pseudo_random && !sim->prng_state)) {
+        return -EINVAL;
+    }
 
     for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
         CacheBank *bank = &sim->banks[i];
@@ -466,7 +659,7 @@ static int cache_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_cache = {
     .name = "tcg-cache-sim",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .pre_save = cache_pre_save,
     .post_load = cache_post_load,
@@ -478,8 +671,13 @@ static const VMStateDescription vmstate_cache = {
         VMSTATE_UINT64(injections, CacheSim),
         VMSTATE_BOOL(retry_insn, CacheSim),
         VMSTATE_UNUSED(sizeof(uint64_t)), /* legacy retry PC */
-        VMSTATE_STRUCT_ARRAY(banks, CacheSim, TCG_CACHE_LEVELS, 1,
-                             vmstate_cache_bank, CacheBank),
+        VMSTATE_STRUCT_SUB_ARRAY(banks, CacheSim, 0, 3, 1,
+                                 vmstate_cache_bank, CacheBank),
+        VMSTATE_STRUCT(banks[TCG_CACHE_L3], CacheSim, 2,
+                       vmstate_cache_bank, CacheBank),
+        VMSTATE_UINT64_V(prng_state, CacheSim, 2),
+        VMSTATE_BOOL_V(restored_l2_inclusive_l1d, CacheSim, 2),
+        VMSTATE_BOOL_V(restored_l2_pseudo_random, CacheSim, 2),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -489,12 +687,19 @@ bool tcg_cache_init(CPUState *cpu, TCGCacheGeometry geometry[TCG_CACHE_LEVELS],
 {
     TCGCacheGeometry *selected = &geometry[trigger_level];
 
+    if (!selected->sets) {
+        error_setg(errp, "SEU target '%s' is disabled",
+                   cache_names[trigger_level]);
+        return false;
+    }
     if (trigger.set != TCG_CACHE_SEU_UNSET &&
         (trigger.set >= selected->sets || trigger.way >= selected->ways)) {
         error_setg(errp, "SEU set or way exceeds the selected cache geometry");
         return false;
     }
     cache_allocate(&cache, geometry);
+    cache.l2_inclusive_l1d = d2000_profile;
+    cache.l2_pseudo_random = d2000_profile;
     cache.cpu = cpu;
     cache.backing = cache_backing;
     cache.counted_pc = trigger.pc;
@@ -514,13 +719,7 @@ void tcg_cache_reset(CPUState *cpu)
         return;
     }
 
-    for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
-        CacheBank *bank = &cache.banks[i];
-
-        memset(bank->lines, 0, bank->count * sizeof(*bank->lines));
-        bank->hits = bank->misses = bank->evictions = bank->writebacks = 0;
-        bank->flips = 0;
-    }
+    cache_reset_banks(&cache);
     g_array_set_size(cache.pending, 0);
     cache.insns = cache.pc_hits = cache.injections = 0;
     cache.counted_pc = trigger.pc;
@@ -749,6 +948,10 @@ bool tcg_cache_flip(CPUState *cpu, TCGCacheLevel level, hwaddr paddr,
         error_setg(errp, "Cache byte or bit is out of range");
         return false;
     }
+    if (!cache_bank_enabled(&cache.banks[level])) {
+        error_setg(errp, "Cache '%s' is disabled", cache_names[level]);
+        return false;
+    }
     if (!cache_resolve_paddr(paddr, &resolved, errp)) {
         return false;
     }
@@ -778,6 +981,9 @@ void tcg_cache_query(GString *out)
     for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
         CacheBank *bank = &cache.banks[i];
 
+        if (!cache_bank_enabled(bank)) {
+            continue;
+        }
         g_string_append_printf(out,
             "%s sets=%u ways=%u line-size=%d hits=%" PRIu64
             " misses=%" PRIu64 " evictions=%" PRIu64 " writebacks=%" PRIu64
@@ -804,9 +1010,13 @@ bool tcg_cache_inspect(CPUState *cpu, hwaddr paddr, GString *out, Error **errp)
     g_string_append(out, "ram data=");
     cache_print_bytes(out, resolved.data);
     for (size_t i = 0; i < TCG_CACHE_LEVELS; i++) {
-        CacheLine *line = cache_find(&cache.banks[i], resolved.paddr,
-                                     resolved.asidx);
+        CacheBank *bank = &cache.banks[i];
+        CacheLine *line;
 
+        if (!cache_bank_enabled(bank)) {
+            continue;
+        }
+        line = cache_find(bank, resolved.paddr, resolved.asidx);
         if (line) {
             g_string_append_printf(out, "%s valid=1 dirty=%d has-seu=%d data=",
                                    cache_names[i], line->dirty, line->has_seu);
@@ -818,36 +1028,22 @@ bool tcg_cache_inspect(CPUState *cpu, hwaddr paddr, GString *out, Error **errp)
     return true;
 }
 
-static void cache_maintain_line(CacheSim *sim, TCGCacheLevel level,
-                                CacheLine *line, bool clean, bool invalidate)
-{
-    if (!line || !line->valid) {
-        return;
-    }
-    if (clean) {
-        cache_clean(sim, level, line);
-    }
-    if (invalidate && (!clean || !line->dirty)) {
-        if (level == TCG_CACHE_L1I && !line->has_seu) {
-            cache_invalidate_code(sim, line);
-        }
-        cache_drop(sim, level, line);
-    }
-}
-
 void tcg_cache_maintain(CPUState *cpu, TCGCacheLevel level, hwaddr paddr,
                         MemTxAttrs attrs, bool clean, bool invalidate, bool poc)
 {
     hwaddr base = cache_base(paddr);
     uint32_t asidx = cpu_asidx_from_attrs(cpu, attrs);
-    CacheLine *line = cache_find(&cache.banks[level], base, asidx);
+    TCGCacheLevel current = level;
 
-    cache_maintain_line(&cache, level, line, clean, invalidate);
-    if (poc && level == TCG_CACHE_L1D) {
-        cache_maintain_line(&cache, TCG_CACHE_L2,
-                            cache_find(&cache.banks[TCG_CACHE_L2], base, asidx),
-                            clean, invalidate);
-    }
+    do {
+        CacheLine *line = cache_find(&cache.banks[current], base, asidx);
+
+        if (!cache_maintain_line(&cache, current, line, clean, invalidate) ||
+            !poc || level != TCG_CACHE_L1D) {
+            break;
+        }
+        current = cache_lower_level(&cache, current);
+    } while (current != TCG_CACHE_LEVELS);
     tcg_cache_invalidate_pending(cpu);
 }
 
@@ -865,14 +1061,12 @@ void tcg_cache_maintain_setway(CPUState *cpu, TCGCacheLevel level,
     }
 }
 
-void tcg_cache_maintain_all(CPUState *cpu, TCGCacheLevel level,
+bool tcg_cache_maintain_all(CPUState *cpu, TCGCacheLevel level,
                             bool clean, bool invalidate)
 {
-    CacheBank *bank = &cache.banks[level];
+    bool ok = cache_maintain_all(&cache, level, clean, invalidate);
 
-    for (size_t i = 0; i < bank->count; i++) {
-        cache_maintain_line(&cache, level, &bank->lines[i], clean, invalidate);
-    }
     tcg_cache_invalidate_pending(cpu);
+    return ok;
 }
 #endif

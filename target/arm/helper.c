@@ -3661,22 +3661,30 @@ static void arm_cache_op_write(CPUARMState *env, const ARMCPRegInfo *ri,
     if (icache && ri->opc2 == 0) {
         tcg_cache_maintain_all(cs, TCG_CACHE_L1I, false, true);
     } else if (!icache && ri->opc2 == 2) {
+        static const TCGCacheLevel levels[] = {
+            TCG_CACHE_L1D, TCG_CACHE_L2, TCG_CACHE_L3,
+        };
         unsigned level = extract64(value, 1, 3);
-        size_t index = level * 2;
+        TCGCacheLevel bank;
         uint64_t id;
         unsigned ways, sets, way_bits, line_shift, set, way;
 
-        if (index > TCG_CACHE_L2) {
+        if (level >= ARRAY_SIZE(levels)) {
             return;
         }
-        id = GET_IDREG_DEMUX(&cpu->isar, CCSIDR_EL1, index);
+        bank = levels[level];
+        id = GET_IDREG_DEMUX(&cpu->isar, CCSIDR_EL1,
+                             arm_cache_ccsidr_index(bank));
+        if (!id) {
+            return;
+        }
         ways = FIELD_EX64(id, CCSIDR_EL1, ASSOCIATIVITY) + 1;
         sets = FIELD_EX64(id, CCSIDR_EL1, NUMSETS) + 1;
         line_shift = FIELD_EX64(id, CCSIDR_EL1, LINESIZE) + 4;
         way_bits = 32 - clz32(ways - 1);
         set = sets > 1 ? extract32(value, line_shift, ctz32(sets)) : 0;
         way = way_bits ? extract32(value, 32 - way_bits, way_bits) : 0;
-        tcg_cache_maintain_setway(cs, index, set, way, clean, invalidate);
+        tcg_cache_maintain_setway(cs, bank, set, way, clean, invalidate);
     } else {
         CPUTLBEntryFull *full;
         ARMMMUFaultInfo fi = { };

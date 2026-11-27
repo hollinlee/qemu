@@ -30,6 +30,9 @@
 #include "exec/breakpoint.h"
 #include "exec/memop.h"
 #include "gdbstub/enums.h"
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+#include "accel/tcg/cache-sim.h"
+#endif
 #ifdef CONFIG_TCG
 #include "accel/tcg/tb-cpu-state.h"
 #include "tcg/tcg-gvec-desc.h"
@@ -40,6 +43,19 @@
 #include "cpu-features.h"
 #include "mmuidx-internal.h"
 
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+static inline unsigned arm_cache_ccsidr_index(TCGCacheLevel level)
+{
+    static const unsigned indices[TCG_CACHE_LEVELS] = {
+        [TCG_CACHE_L1D] = 0,
+        [TCG_CACHE_L1I] = 1,
+        [TCG_CACHE_L2] = 2,
+        [TCG_CACHE_L3] = 4,
+    };
+
+    return indices[level];
+}
+#endif
 /* register banks for CPU modes */
 #define BANK_USRSYS 0
 #define BANK_SVC    1

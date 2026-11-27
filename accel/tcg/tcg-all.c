@@ -86,6 +86,7 @@ static void tcg_accel_instance_init(Object *obj)
     s->cache.paddr = TCG_CACHE_SEU_UNSET;
     s->cache.set = TCG_CACHE_SEU_UNSET;
     s->cache.way = TCG_CACHE_SEU_UNSET;
+    s->cache.profile = g_strdup(TCG_CACHE_DEFAULT_PROFILE);
 #endif
 
     /* If debugging enabled, default "auto on", otherwise off. */
@@ -309,19 +310,42 @@ static void tcg_set_seu_target(Object *obj, const char *value, Error **errp)
     s->cache.target = g_strdup(value);
 }
 
+static char *tcg_get_cache_profile(Object *obj, Error **errp)
+{
+    return g_strdup(TCG_STATE(obj)->cache.profile);
+}
+
+static void tcg_set_cache_profile(Object *obj, const char *value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+
+    g_free(s->cache.profile);
+    s->cache.profile = g_strdup(value);
+}
+
+typedef struct TCGCacheUintProperty {
+    const char *name;
+    size_t offset;
+    size_t presence_offset;
+} TCGCacheUintProperty;
+
 static void tcg_cache_visit_uint(Object *obj, Visitor *v, const char *name,
                                   void *opaque, Error **errp)
 {
-    const size_t *offset = opaque;
+    const TCGCacheUintProperty *property = opaque;
     char *config = (char *)&TCG_STATE(obj)->cache;
-    uint64_t *value = (uint64_t *)(config + *offset);
+    uint64_t *value = (uint64_t *)(config + property->offset);
 
-    visit_type_uint64(v, name, value, errp);
+    if (visit_type_uint64(v, name, value, errp) && visit_is_input(v) &&
+        property->presence_offset) {
+        *(bool *)(config + property->presence_offset) = true;
+    }
 }
 
 static void tcg_accel_finalize(Object *obj)
 {
     g_free(TCG_STATE(obj)->cache.target);
+    g_free(TCG_STATE(obj)->cache.profile);
 }
 #endif
 
@@ -336,10 +360,7 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     ac->allowed = &tcg_allowed;
 
 #ifndef CONFIG_USER_ONLY
-    static struct {
-        const char *name;
-        size_t offset;
-    } properties[] = {
+    static TCGCacheUintProperty properties[] = {
         { "seu-insn", offsetof(TCGCacheConfig, insn) },
         { "seu-pc", offsetof(TCGCacheConfig, pc) },
         { "seu-pc-occ", offsetof(TCGCacheConfig, pc_occ) },
@@ -354,17 +375,23 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         { "l1i-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L1I]) },
         { "l2-sets", offsetof(TCGCacheConfig, sets[TCG_CACHE_L2]) },
         { "l2-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L2]) },
+        { "l3-sets", offsetof(TCGCacheConfig, sets[TCG_CACHE_L3]),
+          offsetof(TCGCacheConfig, l3_sets_set) },
+        { "l3-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L3]),
+          offsetof(TCGCacheConfig, l3_ways_set) },
     };
 
     object_class_property_add_bool(oc, "cache-sim", tcg_get_cache_sim,
                                    tcg_set_cache_sim);
     object_class_property_add_str(oc, "seu-target", tcg_get_seu_target,
                                   tcg_set_seu_target);
+    object_class_property_add_str(oc, "cache-profile", tcg_get_cache_profile,
+                                  tcg_set_cache_profile);
     for (size_t i = 0; i < ARRAY_SIZE(properties); i++) {
         object_class_property_add(oc, properties[i].name, "uint64",
                                   &uint64_type_info, tcg_cache_visit_uint,
                                   tcg_cache_visit_uint, NULL,
-                                  &properties[i].offset);
+                                  &properties[i]);
     }
 #endif
 

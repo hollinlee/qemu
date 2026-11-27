@@ -1867,7 +1867,7 @@
 #
 # Address-space selection and ambiguity follow `x-cache-inspect-line`.
 #
-# @cache: Cache level (l1d, l1i, or l2).
+# @cache: Cache level (l1d, l1i, l2, or l3 when enabled).
 #
 # @paddr: Guest physical address within the line.
 #

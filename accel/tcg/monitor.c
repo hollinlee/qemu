@@ -65,11 +65,17 @@ static void cache_command_cpu(CPUState *cpu, run_on_cpu_data data)
     case CACHE_INSPECT:
         tcg_cache_inspect(cpu, args->paddr, args->output, &args->error);
         break;
-    case CACHE_FLUSH:
-        tcg_cache_maintain_all(cpu, TCG_CACHE_L1D, true, true);
-        tcg_cache_maintain_all(cpu, TCG_CACHE_L2, true, true);
-        tcg_cache_maintain_all(cpu, TCG_CACHE_L1I, false, true);
+    case CACHE_FLUSH: {
+        bool ok = tcg_cache_maintain_all(cpu, TCG_CACHE_L1D, true, true);
+
+        ok &= tcg_cache_maintain_all(cpu, TCG_CACHE_L2, true, true);
+        ok &= tcg_cache_maintain_all(cpu, TCG_CACHE_L3, true, true);
+        ok &= tcg_cache_maintain_all(cpu, TCG_CACHE_L1I, false, true);
+        if (!ok) {
+            error_setg(&args->error, "Failed to flush simulated cache");
+        }
         break;
+    }
     }
 }
 

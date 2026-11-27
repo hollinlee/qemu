@@ -12,11 +12,13 @@
 
 #define TCG_CACHE_LINE_SIZE 64
 #define TCG_CACHE_SEU_UNSET UINT64_MAX
+#define TCG_CACHE_DEFAULT_PROFILE "cortex-a53"
 
 typedef enum TCGCacheLevel {
     TCG_CACHE_L1D,
     TCG_CACHE_L1I,
     TCG_CACHE_L2,
+    TCG_CACHE_L3,
     TCG_CACHE_LEVELS,
 } TCGCacheLevel;
 
@@ -37,7 +39,10 @@ typedef struct TCGCacheConfig {
     uint64_t bit;
     uint64_t sets[TCG_CACHE_LEVELS];
     uint64_t ways[TCG_CACHE_LEVELS];
+    bool l3_sets_set;
+    bool l3_ways_set;
     char *target;
+    char *profile;
 } TCGCacheConfig;
 
 #ifndef TCG_CACHE_TEST
@@ -60,6 +65,8 @@ bool tcg_cache_init(CPUState *cpu, TCGCacheGeometry geometry[TCG_CACHE_LEVELS],
                     Error **errp);
 void tcg_cache_reset(CPUState *cpu);
 bool tcg_cache_configure(const TCGCacheConfig *config, Error **errp);
+void tcg_cache_profile_defaults(TCGCacheLevel level, uint64_t *sets,
+                                uint64_t *ways);
 void tcg_cache_geometry_override(TCGCacheLevel level, uint64_t *sets,
                                  uint64_t *ways);
 
@@ -90,7 +97,7 @@ void tcg_cache_maintain(CPUState *cpu, TCGCacheLevel level, hwaddr paddr,
 void tcg_cache_maintain_setway(CPUState *cpu, TCGCacheLevel level,
                                uint32_t set, uint32_t way,
                                bool clean, bool invalidate);
-void tcg_cache_maintain_all(CPUState *cpu, TCGCacheLevel level,
+bool tcg_cache_maintain_all(CPUState *cpu, TCGCacheLevel level,
                             bool clean, bool invalidate);
 
 #endif
