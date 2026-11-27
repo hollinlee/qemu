@@ -32,6 +32,54 @@
 #include "exec/helper-info.c.inc"
 #undef  HELPER_H
 
+#ifndef CONFIG_USER_ONLY
+#include "accel/tcg/cache-sim.h"
+#include "exec/translation-block.h"
+
+void HELPER(tcg_cache_tb_exec)(CPUArchState *env, void *opaque, uint64_t pc,
+                               uint64_t expected_gen)
+{
+    CPUState *cpu = env_cpu(env);
+    TranslationBlock *tb = opaque;
+    uintptr_t ra = GETPC();
+    uint64_t generation = tcg_cache_code(cpu, pc, NULL, 1, ra);
+
+    tcg_cache_invalidate_pending(cpu);
+    if (tb_cflags(tb) & CF_INVALID) {
+        cpu_restore_state(cpu, ra);
+        cpu_loop_exit_noexc(cpu);
+    }
+    if (generation != expected_gen) {
+        tb_page_addr_t start = tb_page_addr0(tb);
+
+        tb_invalidate_phys_range(cpu, start, start + tb->size - 1);
+        cpu_restore_state(cpu, ra);
+        cpu_loop_exit_noexc(cpu);
+    }
+}
+
+void HELPER(tcg_cache_insn_tick)(CPUArchState *env, uint64_t pc)
+{
+    CPUState *cpu = env_cpu(env);
+
+    if (tcg_cache_tick(cpu, pc)) {
+        cpu_restore_state(cpu, GETPC());
+        cpu_loop_exit_noexc(cpu);
+    }
+}
+#else
+void HELPER(tcg_cache_tb_exec)(CPUArchState *env, void *opaque, uint64_t pc,
+                               uint64_t expected_gen)
+{
+    g_assert_not_reached();
+}
+
+void HELPER(tcg_cache_insn_tick)(CPUArchState *env, uint64_t pc)
+{
+    g_assert_not_reached();
+}
+#endif
+
 uint64_t HELPER(muluh_i64)(uint64_t arg1, uint64_t arg2)
 {
     uint64_t l, h;

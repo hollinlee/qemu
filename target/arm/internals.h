@@ -1518,6 +1518,15 @@ typedef struct ARMCacheAttrs {
     bool is_s2_format:1;
 } ARMCacheAttrs;
 
+static inline bool arm_mair_normal_cacheable(uint8_t attrs)
+{
+    uint8_t inner = extract32(attrs, 0, 4);
+    uint8_t outer = extract32(attrs, 4, 4);
+
+    /* Zero is not a cacheable Normal encoding, and 4 is Non-cacheable. */
+    return inner && outer && inner != 4 && outer != 4;
+}
+
 /* Fields that are valid upon success. */
 typedef struct GetPhysAddrResult {
     CPUTLBEntryFull f;

@@ -23,6 +23,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
 #include "tcg/tcg.h"
 #include "tcg/tcg-temp-internal.h"
 #include "tcg/tcg-op-common.h"
@@ -672,14 +673,36 @@ static void tcg_gen_nonatomic_cmpxchg_int(TCGType type, TCGTemp *retv,
                                           TCGTemp *newv, unsigned idx,
                                           MemOp memop)
 {
-    g_autoptr(TCGTemp) t1 = tcg_temp_new_ebb(type);
+    bool cache_sim = tcg_cache_sim_enabled();
+    g_autoptr(TCGTemp) t1 = NULL;
     g_autoptr(TCGTemp) t2 = tcg_temp_new_ebb(type);
 
+    if (cache_sim) {
+        /* The loaded value remains live across the conditional store. */
+        t1 = type == TCG_TYPE_I32 ? tcgv_i32_temp(tcg_temp_new_i32()) :
+                                   tcgv_i64_temp(tcg_temp_new_i64());
+    } else {
+        t1 = tcg_temp_new_ebb(type);
+    }
     tcg_gen_ext(type, t2, cmpv, memop & MO_SIZE);
 
     tcg_gen_qemu_ld_int(type, t1, addr, idx, memop & ~MO_SIGN);
-    tcg_gen_movcond(type, TCG_COND_EQ, t2, t1, t2, newv, t1);
-    tcg_gen_qemu_st_int(type, t2, addr, idx, memop);
+    if (cache_sim) {
+        TCGLabel *done = gen_new_label();
+
+        if (type == TCG_TYPE_I32) {
+            tcg_gen_brcond_i32(TCG_COND_NE, temp_tcgv_i32(t1),
+                               temp_tcgv_i32(t2), done);
+        } else {
+            tcg_gen_brcond_i64(TCG_COND_NE, temp_tcgv_i64(t1),
+                               temp_tcgv_i64(t2), done);
+        }
+        tcg_gen_qemu_st_int(type, newv, addr, idx, memop);
+        gen_set_label(done);
+    } else {
+        tcg_gen_movcond(type, TCG_COND_EQ, t2, t1, t2, newv, t1);
+        tcg_gen_qemu_st_int(type, t2, addr, idx, memop);
+    }
 
     if (memop & MO_SIGN) {
         tcg_gen_ext(type, retv, t1, memop);
@@ -796,8 +819,9 @@ static void tcg_gen_nonatomic_cmpxchg_i128_int(TCGv_i128 retv, TCGTemp *addr,
                                                TCGv_i128 cmpv, TCGv_i128 newv,
                                                TCGArg idx, MemOp memop)
 {
-    TCGv_i128 oldv = tcg_temp_ebb_new_i128();
-    TCGv_i128 tmpv = tcg_temp_ebb_new_i128();
+    bool cache_sim = tcg_cache_sim_enabled();
+    TCGv_i128 oldv = cache_sim ? tcg_temp_new_i128() : tcg_temp_ebb_new_i128();
+    TCGv_i128 tmpv;
     TCGv_i64 t0 = tcg_temp_ebb_new_i64();
     TCGv_i64 t1 = tcg_temp_ebb_new_i64();
     TCGv_i64 z = tcg_constant_i64(0);
@@ -809,19 +833,29 @@ static void tcg_gen_nonatomic_cmpxchg_i128_int(TCGv_i128 retv, TCGTemp *addr,
     tcg_gen_xor_i64(t1, TCGV128_HIGH(oldv), TCGV128_HIGH(cmpv));
     tcg_gen_or_i64(t0, t0, t1);
 
-    /* tmpv = equal ? newv : oldv */
-    tcg_gen_movcond_i64(TCG_COND_EQ, TCGV128_LOW(tmpv), t0, z,
-                        TCGV128_LOW(newv), TCGV128_LOW(oldv));
-    tcg_gen_movcond_i64(TCG_COND_EQ, TCGV128_HIGH(tmpv), t0, z,
-                        TCGV128_HIGH(newv), TCGV128_HIGH(oldv));
+    if (cache_sim) {
+        TCGLabel *done = gen_new_label();
 
-    /* Unconditional writeback. */
-    tcg_gen_qemu_st_i128_int(tmpv, addr, idx, memop);
+        tcg_gen_brcond_i64(TCG_COND_NE, t0, z, done);
+        tcg_gen_qemu_st_i128_int(newv, addr, idx, memop);
+        gen_set_label(done);
+    } else {
+        tmpv = tcg_temp_ebb_new_i128();
+
+        /* tmpv = equal ? newv : oldv */
+        tcg_gen_movcond_i64(TCG_COND_EQ, TCGV128_LOW(tmpv), t0, z,
+                            TCGV128_LOW(newv), TCGV128_LOW(oldv));
+        tcg_gen_movcond_i64(TCG_COND_EQ, TCGV128_HIGH(tmpv), t0, z,
+                            TCGV128_HIGH(newv), TCGV128_HIGH(oldv));
+
+        /* Unconditional writeback. */
+        tcg_gen_qemu_st_i128_int(tmpv, addr, idx, memop);
+        tcg_temp_free_i128(tmpv);
+    }
     tcg_gen_mov_i128(retv, oldv);
 
     tcg_temp_free_i64(t0);
     tcg_temp_free_i64(t1);
-    tcg_temp_free_i128(tmpv);
     tcg_temp_free_i128(oldv);
 }
 

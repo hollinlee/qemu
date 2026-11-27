@@ -233,6 +233,20 @@ ERST
 
 #if defined(CONFIG_TCG)
     {
+        .name       = "cache",
+        .args_type  = "",
+        .params     = "",
+        .help       = "show simulated TCG cache geometry and counters",
+    },
+#endif
+
+SRST
+  ``info cache``
+    Show simulated TCG cache geometry and counters.
+ERST
+
+#if defined(CONFIG_TCG)
+    {
         .name       = "jit",
         .args_type  = "",
         .params     = "",

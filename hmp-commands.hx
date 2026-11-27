@@ -1869,6 +1869,51 @@ SRST
   List event channels in the guest
 ERST
 
+#if defined(CONFIG_TCG)
+    {
+        .name       = "cache_bitflip",
+        .args_type  = "cache:s,paddr:l,byte:l,bit:l",
+        .params     = "cache paddr byte bit",
+        .help       = "flip a bit in a simulated cache line",
+        .cmd        = hmp_cache_bitflip,
+    },
+#endif
+
+SRST
+``cache_bitflip`` *cache* *paddr* *byte* *bit*
+  Flip a bit in a resident simulated cache line.
+ERST
+
+#if defined(CONFIG_TCG)
+    {
+        .name       = "cache_line",
+        .args_type  = "paddr:l",
+        .params     = "paddr",
+        .help       = "inspect a simulated cache line",
+        .cmd        = hmp_cache_line,
+    },
+#endif
+
+SRST
+``cache_line`` *paddr*
+  Inspect a guest physical line in the simulated caches and RAM.
+ERST
+
+#if defined(CONFIG_TCG)
+    {
+        .name       = "cache_flush",
+        .args_type  = "",
+        .params     = "",
+        .help       = "write back and invalidate simulated cache lines",
+        .cmd        = hmp_cache_flush,
+    },
+#endif
+
+SRST
+``cache_flush``
+  Write back dirty simulated cache lines and invalidate the hierarchy.
+ERST
+
 HXCOMM *** MUST BE LAST ENTRY **
     {
         .name       = "info",

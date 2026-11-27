@@ -19,6 +19,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
 #include "qemu/qemu-print.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
@@ -337,6 +338,12 @@ static void arm_cpu_reset_hold(Object *obj, ResetType type)
     CPUARMState *env = &cpu->env;
 
     trace_arm_cpu_reset(arm_cpu_mp_affinity(cpu));
+
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    if (tcg_cache_sim_enabled()) {
+        tcg_cache_reset(cs);
+    }
+#endif
 
     if (acc->parent_phases.hold) {
         acc->parent_phases.hold(obj, type);
@@ -1853,8 +1860,48 @@ static void arm_cpu_realizefn(DeviceState *dev, Error **errp)
     Error *local_err = NULL;
 
 #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
-    /* Use pc-relative instructions in system-mode */
-    tcg_cflags_set(cs, CF_PCREL);
+    if (tcg_cache_sim_enabled()) {
+        TCGCacheGeometry geometry[TCG_CACHE_LEVELS];
+
+        if (!object_dynamic_cast(OBJECT(cpu),
+                                 ARM_CPU_TYPE_NAME("cortex-a53"))) {
+            error_setg(errp, "TCG cache simulation requires Cortex-A53");
+            return;
+        }
+        for (size_t i = 0; i < ARRAY_SIZE(geometry); i++) {
+            uint64_t id = GET_IDREG_DEMUX(isar, CCSIDR_EL1, i);
+            unsigned line = 16 << FIELD_EX64(id, CCSIDR_EL1, LINESIZE);
+            uint64_t ways = FIELD_EX64(id, CCSIDR_EL1, ASSOCIATIVITY) + 1;
+            uint64_t sets = FIELD_EX64(id, CCSIDR_EL1, NUMSETS) + 1;
+            uint64_t max_ways = R_CCSIDR_EL1_ASSOCIATIVITY_LENGTH;
+            uint64_t max_sets = R_CCSIDR_EL1_NUMSETS_LENGTH;
+            unsigned ccsidr_flags = extract64(id, 28, 4);
+
+            assert(line == TCG_CACHE_LINE_SIZE);
+            if (i == TCG_CACHE_L1I && ways == 1) {
+                ways *= 2;
+                sets /= 2;
+            }
+            tcg_cache_geometry_override(i, &sets, &ways);
+            if (!is_power_of_2(sets) || !is_power_of_2(ways) ||
+                sets > (1ull << max_sets) || ways > (1ull << max_ways) ||
+                sets * ways * line > UINT_MAX) {
+                error_setg(errp, "Invalid geometry for the %s cache",
+                           tcg_cache_level_name(i));
+                return;
+            }
+            geometry[i] = (TCGCacheGeometry){ sets, ways };
+            SET_IDREG_DEMUX(isar, CCSIDR_EL1, i,
+                            make_ccsidr(CCSIDR_FORMAT_LEGACY, ways, line,
+                                        sets * ways * line, ccsidr_flags));
+        }
+        if (!tcg_cache_init(cs, geometry, errp)) {
+            return;
+        }
+    } else {
+        /* Use pc-relative instructions in system-mode. */
+        tcg_cflags_set(cs, CF_PCREL);
+    }
 #endif
 
     /* If we needed to query the host kernel for the CPU features
@@ -2610,6 +2657,22 @@ static vaddr aprofile_pointer_wrap(CPUState *cs, int mmu_idx,
 }
 #endif /* !CONFIG_USER_ONLY */
 
+#ifndef CONFIG_USER_ONLY
+static bool arm_cache_sim_cacheable(CPUState *cs, CPUTLBEntryFull *full,
+                                    MMUAccessType type)
+{
+    CPUARMState *env = cpu_env(cs);
+    uint64_t sctlr = regime_sctlr(env, arm_mmu_idx(env));
+    bool normal_cacheable =
+        arm_mair_normal_cacheable(full->extra.arm.pte_attrs);
+
+    if (type == MMU_INST_FETCH) {
+        return is_a64(env) && (sctlr & SCTLR_I) && normal_cacheable;
+    }
+    return (sctlr & SCTLR_C) && normal_cacheable;
+}
+#endif
+
 static const TCGCPUOps arm_tcg_ops = {
     .mttcg_supported = true,
     /* ARM processors have a weak memory model */
@@ -2628,6 +2691,7 @@ static const TCGCPUOps arm_tcg_ops = {
     .record_sigbus = arm_cpu_record_sigbus,
     .untagged_addr = aarch64_untagged_addr,
 #else
+    .cache_sim_cacheable = arm_cache_sim_cacheable,
     .tlb_fill_align = arm_cpu_tlb_fill_align,
     .pointer_wrap = aprofile_pointer_wrap,
     .cpu_exec_interrupt = arm_cpu_exec_interrupt,

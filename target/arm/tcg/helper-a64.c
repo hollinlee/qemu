@@ -18,6 +18,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
 #include "qemu/units.h"
 #include "cpu.h"
 #include "gdbstub/helpers.h"
@@ -803,6 +804,22 @@ void HELPER(dc_zva)(CPUARMState *env, uint64_t vaddr_in)
      * Trapless lookup.  In addition to actual invalid page, may
      * return NULL for I/O, watchpoints, clean pages, etc.
      */
+#ifndef CONFIG_USER_ONLY
+    if (tcg_cache_sim_enabled()) {
+        CPUTLBEntryFull *full;
+        uint8_t zero[TCG_CACHE_LINE_SIZE] = { 0 };
+
+        (void)probe_write(env, vaddr_in, 1, mmu_idx, ra);
+        mem = probe_write(env, vaddr, blocklen, mmu_idx, ra);
+        probe_access_full(env, vaddr, blocklen, MMU_DATA_STORE, mmu_idx,
+                          false, &mem, &full, ra);
+        if (blocklen <= sizeof(zero) &&
+            tcg_cache_access_tlb(env_cpu(env), full, vaddr, MMU_DATA_STORE,
+                                 zero, blocklen)) {
+            return;
+        }
+    }
+#endif
     mem = tlb_vaddr_to_host(env, vaddr, MMU_DATA_STORE, mmu_idx);
 
 #ifndef CONFIG_USER_ONLY

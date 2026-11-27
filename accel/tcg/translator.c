@@ -8,6 +8,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
@@ -20,11 +21,15 @@
 #endif
 #include "exec/plugin-gen.h"
 #include "tcg/tcg-op-common.h"
+#include "tcg/tcg-temp-internal.h"
 #include "internal-common.h"
 #include "disas/disas.h"
 #include "tb-internal.h"
 
 #ifndef CONFIG_USER_ONLY
+static void record_save(DisasContextBase *db, vaddr pc,
+                        const void *from, int size);
+
 static void set_can_do_io(DisasContextBase *db, bool val)
 {
     QEMU_BUILD_BUG_ON(sizeof_field(CPUState, neg.can_do_io) != 1);
@@ -161,6 +166,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     bool plugin_enabled;
 #ifndef CONFIG_USER_ONLY
     TCGOp *first_insn_start = NULL;
+    uint64_t cache_code_gen = 0;
 #endif
 
     tcg_ctx->addr_type = addr_type;
@@ -182,6 +188,22 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->code_mmuidx = cpu_mmu_index(cpu, true);
 
     ops->init_disas_context(db, cpu);
+#ifndef CONFIG_USER_ONLY
+    if (tcg_cache_sim_enabled() && host_pc) {
+        /*
+         * Cortex-A53 A64 instructions are fixed-width. Keep each TB in one
+         * I-cache line so the entry check can validate its entire decode.
+         * The translator's recorded bytes back the plugin and disassembler.
+         */
+        cache_code_gen = tcg_cache_code(cpu, pc, NULL, 1, 0);
+        if (cache_code_gen) {
+            size_t remaining = TCG_CACHE_LINE_SIZE - (pc % TCG_CACHE_LINE_SIZE);
+            size_t bytes = MIN(remaining, sizeof(db->record));
+
+            db->max_insns = MIN(db->max_insns, bytes / sizeof(uint32_t));
+        }
+    }
+#endif
     tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
 
     /* Start translating.  */
@@ -199,6 +221,26 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 #ifndef CONFIG_USER_ONLY
         if (first_insn_start == NULL) {
             first_insn_start = db->insn_start;
+            if (tcg_cache_sim_enabled() && host_pc) {
+                gen_helper_tcg_cache_tb_exec(tcg_env, tcg_constant_ptr(tb),
+                                            tcg_constant_i64(pc),
+                                            tcg_constant_i64(cache_code_gen));
+            }
+        }
+        /* The original TB counted the instruction before its MMIO retry. */
+        if (tcg_cache_sim_enabled() && !(cflags & CF_MEMI_ONLY)) {
+            if (tcg_cache_needs_ticks()) {
+                gen_helper_tcg_cache_insn_tick(tcg_env,
+                                              tcg_constant_i64(db->pc_next));
+            } else {
+                TCGv_ptr count_ptr = tcg_constant_ptr(tcg_cache_insn_counter());
+                TCGv_i64 count = tcg_temp_ebb_new_i64();
+
+                tcg_gen_ld_i64(count, count_ptr, 0);
+                tcg_gen_addi_i64(count, count, 1);
+                tcg_gen_st_i64(count, count_ptr, 0);
+                tcg_temp_free_i64(count);
+            }
         }
 #endif
         tcg_debug_assert(db->is_jmp == DISAS_NEXT);  /* no early exit */
@@ -380,6 +422,14 @@ static bool translator_ld(CPUArchState *env, DisasContextBase *db,
     }
 
  do_read:
+#ifndef CONFIG_USER_ONLY
+    if (tcg_cache_sim_enabled() &&
+        tcg_cache_code(env_cpu(env), pc, dest, len, 0)) {
+        /* Record the cache bytes for plugin consumers below. */
+        record_save(db, pc, dest, len);
+        return true;
+    }
+#endif
     /*
      * Assume aligned reads should be atomic, if possible.
      * We're not in a position to jump out with EXCP_ATOMIC.
@@ -481,7 +531,8 @@ bool translator_st(const DisasContextBase *db, void *dest,
         return false;
     }
 
-    if (!db->fake_insn) {
+    if (!db->fake_insn &&
+        !(tcg_cache_sim_enabled() && db->record_len)) {
         size_t offset_page1 = -(db->pc_first | TARGET_PAGE_MASK);
 
         /* Get all the bytes from the first page. */

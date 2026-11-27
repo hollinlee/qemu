@@ -27,6 +27,7 @@
 #include "exec/page-protection.h"
 #include "system/memory.h"
 #include "system/physmem.h"
+#include "accel/tcg/cache-sim.h"
 #include "accel/tcg/cpu-ldst-common.h"
 #include "accel/tcg/cpu-mmu-index.h"
 #include "exec/cputlb.h"
@@ -1037,6 +1038,10 @@ void tlb_set_page_full(CPUState *cpu, int mmu_idx,
 
     write_flags = read_flags;
     if (is_ram) {
+        if (tcg_cache_sim_enabled()) {
+            read_flags |= TLB_FORCE_SLOW;
+            write_flags |= TLB_FORCE_SLOW;
+        }
         iotlb = memory_region_get_ram_addr(section->mr) + xlat;
         assert(!(iotlb & ~TARGET_PAGE_MASK));
         /*
@@ -1755,7 +1760,7 @@ static bool mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
  * or io operations to proceed.  Return the host address.
  */
 static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
-                               int size, uintptr_t retaddr)
+                               int size, uintptr_t retaddr, bool **cache_dirty)
 {
     uintptr_t mmu_idx = get_mmuidx(oi);
     MemOp mop = get_memop(oi);
@@ -1854,6 +1859,13 @@ static void *atomic_mmu_lookup(CPUState *cpu, vaddr addr, MemOpIdx oi,
                              full->attrs, wp_flags, retaddr);
     }
 
+    if (tcg_cache_sim_enabled()) {
+        void *cache_ptr = tcg_cache_atomic_ptr(cpu, full, addr, cache_dirty);
+
+        if (cache_ptr) {
+            return cache_ptr;
+        }
+    }
     return hostaddr;
 
  stop_the_world:
@@ -1973,6 +1985,21 @@ static Int128 do_ld16_mmio_beN(CPUState *cpu, CPUTLBEntryFull *full,
  * Load @p->size bytes from @p->haddr, which is RAM.
  * The bytes to concatenated in big-endian order with @ret_be.
  */
+static bool cache_read(CPUState *cpu, MMULookupPageData *p,
+                       MMUAccessType type, void *buf)
+{
+    return tcg_cache_sim_enabled() && !(p->flags & TLB_MMIO) &&
+           tcg_cache_access_tlb(cpu, p->full, p->addr, type, buf, p->size);
+}
+
+static bool cache_write(CPUState *cpu, MMULookupPageData *p, void *buf)
+{
+    return tcg_cache_sim_enabled() &&
+           !(p->flags & (TLB_MMIO | TLB_DISCARD_WRITE)) &&
+           tcg_cache_access_tlb(cpu, p->full, p->addr, MMU_DATA_STORE,
+                                buf, p->size);
+}
+
 static uint64_t do_ld_bytes_beN(MMULookupPageData *p, uint64_t ret_be)
 {
     uint8_t *haddr = p->haddr;
@@ -2087,6 +2114,15 @@ static uint64_t do_ld_beN(CPUState *cpu, MMULookupPageData *p,
     MemOp atom;
     unsigned tmp, half_size;
 
+    uint8_t bytes[8];
+
+    if (cache_read(cpu, p, type, bytes)) {
+        for (int i = 0; i < p->size; i++) {
+            ret_be = (ret_be << 8) | bytes[i];
+        }
+        return ret_be;
+    }
+
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_ld_mmio_beN(cpu, p->full, ret_be, p->addr, p->size,
                               mmu_idx, type, ra);
@@ -2133,6 +2169,19 @@ static Int128 do_ld16_beN(CPUState *cpu, MMULookupPageData *p,
     uint64_t b;
     MemOp atom;
 
+    uint8_t bytes[16];
+
+    if (cache_read(cpu, p, MMU_DATA_LOAD, bytes)) {
+        b = 0;
+        for (int i = 0; i < size - 8; i++) {
+            a = (a << 8) | bytes[i];
+        }
+        for (int i = size - 8; i < size; i++) {
+            b = (b << 8) | bytes[i];
+        }
+        return int128_make128(b, a);
+    }
+
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_ld16_mmio_beN(cpu, p->full, a, p->addr, size, mmu_idx, ra);
     }
@@ -2178,6 +2227,11 @@ static Int128 do_ld16_beN(CPUState *cpu, MMULookupPageData *p,
 static uint8_t do_ld_1(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
                        MMUAccessType type, uintptr_t ra)
 {
+    uint8_t byte;
+
+    if (cache_read(cpu, p, type, &byte)) {
+        return byte;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_ld_mmio_beN(cpu, p->full, 0, p->addr, 1, mmu_idx, type, ra);
     } else {
@@ -2190,6 +2244,9 @@ static uint16_t do_ld_2(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
 {
     uint16_t ret;
 
+    if (cache_read(cpu, p, type, &ret)) {
+        return (memop & MO_BSWAP) ? bswap16(ret) : ret;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         ret = do_ld_mmio_beN(cpu, p->full, 0, p->addr, 2, mmu_idx, type, ra);
         if ((memop & MO_BSWAP) == MO_LE) {
@@ -2210,6 +2267,9 @@ static uint32_t do_ld_4(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
 {
     uint32_t ret;
 
+    if (cache_read(cpu, p, type, &ret)) {
+        return (memop & MO_BSWAP) ? bswap32(ret) : ret;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         ret = do_ld_mmio_beN(cpu, p->full, 0, p->addr, 4, mmu_idx, type, ra);
         if ((memop & MO_BSWAP) == MO_LE) {
@@ -2230,6 +2290,9 @@ static uint64_t do_ld_8(CPUState *cpu, MMULookupPageData *p, int mmu_idx,
 {
     uint64_t ret;
 
+    if (cache_read(cpu, p, type, &ret)) {
+        return (memop & MO_BSWAP) ? bswap64(ret) : ret;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         ret = do_ld_mmio_beN(cpu, p->full, 0, p->addr, 8, mmu_idx, type, ra);
         if ((memop & MO_BSWAP) == MO_LE) {
@@ -2337,6 +2400,9 @@ static Int128 do_ld16_mmu(CPUState *cpu, vaddr addr,
     cpu_req_mo(cpu, TCG_MO_LD_LD | TCG_MO_ST_LD);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_LOAD, &l);
     if (likely(!crosspage)) {
+        if (cache_read(cpu, &l.page[0], MMU_DATA_LOAD, &ret)) {
+            return (l.memop & MO_BSWAP) ? bswap128(ret) : ret;
+        }
         if (unlikely(l.page[0].flags & TLB_MMIO)) {
             ret = do_ld16_mmio_beN(cpu, l.page[0].full, 0, addr, 16,
                                    l.mmu_idx, ra);
@@ -2487,6 +2553,12 @@ static uint64_t do_st_leN(CPUState *cpu, MMULookupPageData *p,
     MemOp atom;
     unsigned tmp, half_size;
 
+    uint64_t bytes = cpu_to_le64(val_le);
+
+    if (cache_write(cpu, p, &bytes)) {
+        return val_le >> (p->size * 8);
+    }
+
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_st_mmio_leN(cpu, p->full, val_le, p->addr,
                               p->size, mmu_idx, ra);
@@ -2535,6 +2607,14 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
     int size = p->size;
     MemOp atom;
 
+    uint8_t bytes[16];
+
+    stq_le_p(bytes, int128_getlo(val_le));
+    stq_le_p(bytes + 8, int128_gethi(val_le));
+    if (cache_write(cpu, p, bytes)) {
+        return int128_gethi(val_le) >> ((size - 8) * 8);
+    }
+
     if (unlikely(p->flags & TLB_MMIO)) {
         return do_st16_mmio_leN(cpu, p->full, val_le, p->addr,
                                 size, mmu_idx, ra);
@@ -2580,6 +2660,11 @@ static uint64_t do_st16_leN(CPUState *cpu, MMULookupPageData *p,
 static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
                     int mmu_idx, uintptr_t ra)
 {
+    uint8_t bytes = val;
+
+    if (cache_write(cpu, p, &bytes)) {
+        return;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         do_st_mmio_leN(cpu, p->full, val, p->addr, 1, mmu_idx, ra);
     } else if (unlikely(p->flags & TLB_DISCARD_WRITE)) {
@@ -2592,6 +2677,11 @@ static void do_st_1(CPUState *cpu, MMULookupPageData *p, uint8_t val,
 static void do_st_2(CPUState *cpu, MMULookupPageData *p, uint16_t val,
                     int mmu_idx, MemOp memop, uintptr_t ra)
 {
+    uint16_t bytes = (memop & MO_BSWAP) ? bswap16(val) : val;
+
+    if (cache_write(cpu, p, &bytes)) {
+        return;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         if ((memop & MO_BSWAP) != MO_LE) {
             val = bswap16(val);
@@ -2611,6 +2701,11 @@ static void do_st_2(CPUState *cpu, MMULookupPageData *p, uint16_t val,
 static void do_st_4(CPUState *cpu, MMULookupPageData *p, uint32_t val,
                     int mmu_idx, MemOp memop, uintptr_t ra)
 {
+    uint32_t bytes = (memop & MO_BSWAP) ? bswap32(val) : val;
+
+    if (cache_write(cpu, p, &bytes)) {
+        return;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         if ((memop & MO_BSWAP) != MO_LE) {
             val = bswap32(val);
@@ -2630,6 +2725,11 @@ static void do_st_4(CPUState *cpu, MMULookupPageData *p, uint32_t val,
 static void do_st_8(CPUState *cpu, MMULookupPageData *p, uint64_t val,
                     int mmu_idx, MemOp memop, uintptr_t ra)
 {
+    uint64_t bytes = (memop & MO_BSWAP) ? bswap64(val) : val;
+
+    if (cache_write(cpu, p, &bytes)) {
+        return;
+    }
     if (unlikely(p->flags & TLB_MMIO)) {
         if ((memop & MO_BSWAP) != MO_LE) {
             val = bswap64(val);
@@ -2735,6 +2835,11 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
     cpu_req_mo(cpu, TCG_MO_LD_ST | TCG_MO_ST_ST);
     crosspage = mmu_lookup(cpu, addr, oi, ra, MMU_DATA_STORE, &l);
     if (likely(!crosspage)) {
+        Int128 bytes = (l.memop & MO_BSWAP) ? bswap128(val) : val;
+
+        if (cache_write(cpu, &l.page[0], &bytes)) {
+            return;
+        }
         if (unlikely(l.page[0].flags & TLB_MMIO)) {
             if ((l.memop & MO_BSWAP) != MO_LE) {
                 val = bswap128(val);
@@ -2791,6 +2896,17 @@ static void do_st16_mmu(CPUState *cpu, vaddr addr, Int128 val,
 
 #define ATOMIC_NAME(X) \
     glue(glue(glue(cpu_atomic_ ## X, SUFFIX), END), _mmu)
+
+#define ATOMIC_CACHE_LOOKUP(type) \
+    bool *cache_dirty = NULL; \
+    type *haddr = atomic_mmu_lookup(env_cpu(env), addr, oi, \
+                                         DATA_SIZE, retaddr, &cache_dirty)
+#define ATOMIC_CACHE_DIRTY(success) \
+    do { \
+        if (cache_dirty && (success)) { \
+            *cache_dirty = true; \
+        } \
+    } while (0)
 
 #define ATOMIC_MMU_CLEANUP
 

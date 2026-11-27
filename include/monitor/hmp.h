@@ -31,6 +31,10 @@ MonitorHMP *monitor_cur_hmp(void);
         g_assert_not_reached(); \
     }
 
+void hmp_cache_bitflip(MonitorHMP *hmp, const QDict *qdict);
+void hmp_cache_line(MonitorHMP *hmp, const QDict *qdict);
+void hmp_cache_flush(MonitorHMP *hmp, const QDict *qdict);
+
 struct MonitorDef {
     const char *name;
     int offset;

@@ -7,6 +7,9 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
+#include "exec/target_page.h"
+#include "exec/tlb-flags.h"
 #include "qemu/log.h"
 #include "qemu/cutils.h"
 #include "trace.h"
@@ -3645,6 +3648,82 @@ static void ic_ivau_write(CPUARMState *env, const ARMCPRegInfo *ri,
 }
 #endif
 
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+static void arm_cache_op_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value)
+{
+    CPUState *cs = env_cpu(env);
+    ARMCPU *cpu = env_archcpu(env);
+    bool icache = ri->name[0] == 'I';
+    bool clean = !icache && ri->crm != 6;
+    bool invalidate = icache || ri->crm == 6 || ri->crm == 14;
+
+    if (icache && ri->opc2 == 0) {
+        tcg_cache_maintain_all(cs, TCG_CACHE_L1I, false, true);
+    } else if (!icache && ri->opc2 == 2) {
+        unsigned level = extract64(value, 1, 3);
+        size_t index = level * 2;
+        uint64_t id;
+        unsigned ways, sets, way_bits, line_shift, set, way;
+
+        if (index > TCG_CACHE_L2) {
+            return;
+        }
+        id = GET_IDREG_DEMUX(&cpu->isar, CCSIDR_EL1, index);
+        ways = FIELD_EX64(id, CCSIDR_EL1, ASSOCIATIVITY) + 1;
+        sets = FIELD_EX64(id, CCSIDR_EL1, NUMSETS) + 1;
+        line_shift = FIELD_EX64(id, CCSIDR_EL1, LINESIZE) + 4;
+        way_bits = 32 - clz32(ways - 1);
+        set = sets > 1 ? extract32(value, line_shift, ctz32(sets)) : 0;
+        way = way_bits ? extract32(value, 32 - way_bits, way_bits) : 0;
+        tcg_cache_maintain_setway(cs, index, set, way, clean, invalidate);
+    } else {
+        CPUTLBEntryFull *full;
+        ARMMMUFaultInfo fi = { };
+        ARMMMUIdx idx = arm_mmu_idx(env);
+        ARMVAParameters param = aa64_va_parameters(env, value, idx,
+                                                    true, false);
+        vaddr addr = value;
+        int flags;
+
+        if (param.tbi) {
+            addr = regime_has_2_ranges(idx) ? sextract64(value, 0, 56)
+                                            : extract64(value, 0, 56);
+        }
+        env->tlb_fi = &fi;
+        flags = probe_access_full_mmu(env, addr, 0, MMU_DATA_LOAD,
+                                      arm_to_core_mmu_idx(idx), NULL, &full);
+        env->tlb_fi = NULL;
+        if (flags & TLB_INVALID_MASK) {
+            int target_el = exception_target_el(env);
+            uint32_t fsr = arm_fi_to_lfsc(&fi);
+            uint32_t syn;
+
+            if (fi.stage2) {
+                target_el = 2;
+                env->cp15.hpfar_el2 = extract64(fi.s2addr, 12, 47) << 4;
+                if (arm_is_secure_below_el3(env) && fi.s1ns) {
+                    env->cp15.hpfar_el2 |= HPFAR_NS;
+                }
+            }
+            syn = syn_data_abort_no_iss(arm_current_el(env) == target_el,
+                                        0, fi.ea, 1, fi.s1ptw, 1,
+                                        extract32(fsr, 0, 6));
+            env->exception.vaddress = value;
+            env->exception.fsr = fsr;
+            raise_exception(env, EXCP_DATA_ABORT, syn, target_el);
+        }
+        if (!(flags & TLB_MMIO)) {
+            hwaddr paddr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
+
+            tcg_cache_maintain(cs, icache ? TCG_CACHE_L1I : TCG_CACHE_L1D,
+                               paddr, full->attrs, clean, invalidate,
+                               ri->crm != 11);
+        }
+    }
+}
+#endif
+
 static const ARMCPRegInfo v8_cp_reginfo[] = {
     /*
      * Minimal set of EL0-visible registers. This will need to be expanded
@@ -7135,7 +7214,25 @@ void register_cp_regs_for_features(ARMCPU *cpu)
             define_arm_cp_regs(cpu, el1_reset_regs);
         }
         define_arm_cp_regs(cpu, v8_idregs);
-        define_arm_cp_regs(cpu, v8_cp_reginfo);
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+        if (tcg_cache_sim_enabled()) {
+            for (size_t j = 0; j < ARRAY_SIZE(v8_cp_reginfo); j++) {
+                ARMCPRegInfo reg = v8_cp_reginfo[j];
+
+                if (reg.state == ARM_CP_STATE_AA64 &&
+                    reg.type == ARM_CP_NOP &&
+                    (g_str_has_prefix(reg.name, "IC_") ||
+                     g_str_has_prefix(reg.name, "DC_"))) {
+                    reg.type = ARM_CP_NO_RAW;
+                    reg.writefn = arm_cache_op_write;
+                }
+                define_one_arm_cp_reg(cpu, &reg);
+            }
+        } else
+#endif
+        {
+            define_arm_cp_regs(cpu, v8_cp_reginfo);
+        }
         if (cpu_isar_feature(aa64_aa32_el1, cpu)) {
             define_arm_cp_regs(cpu, v8_aa32_el1_reginfo);
         }

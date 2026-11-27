@@ -38,6 +38,7 @@
 #include "qemu/units.h"
 #include "qemu/target-info.h"
 #ifndef CONFIG_USER_ONLY
+#include "accel/tcg/cache-sim.h"
 #include "hw/core/boards.h"
 #include "exec/tb-flush.h"
 #include "system/runstate.h"
@@ -55,6 +56,9 @@ struct TCGState {
     bool one_insn_per_tb;
     int splitwx_enabled;
     unsigned long tb_size;
+#ifndef CONFIG_USER_ONLY
+    TCGCacheConfig cache;
+#endif
 };
 typedef struct TCGState TCGState;
 
@@ -74,6 +78,15 @@ bool qemu_tcg_mttcg_enabled(void)
 static void tcg_accel_instance_init(Object *obj)
 {
     TCGState *s = TCG_STATE(obj);
+
+#ifndef CONFIG_USER_ONLY
+    s->cache.insn = TCG_CACHE_SEU_UNSET;
+    s->cache.pc = TCG_CACHE_SEU_UNSET;
+    s->cache.pc_occ = 1;
+    s->cache.paddr = TCG_CACHE_SEU_UNSET;
+    s->cache.set = TCG_CACHE_SEU_UNSET;
+    s->cache.way = TCG_CACHE_SEU_UNSET;
+#endif
 
     /* If debugging enabled, default "auto on", otherwise off. */
 #if defined(CONFIG_DEBUG_TCG) && !defined(CONFIG_USER_ONLY)
@@ -110,6 +123,21 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 #ifndef CONFIG_USER_ONLY
     CPUClass *cc = CPU_CLASS(object_class_by_name(target_cpu_type()));
     bool mttcg_supported = cc->tcg_ops->mttcg_supported;
+    Error *err = NULL;
+
+    if (s->cache.enabled &&
+        (ms->smp.cpus != 1 || ms->smp.max_cpus != 1 ||
+         !cc->tcg_ops->cache_sim_cacheable)) {
+        error_report("cache-sim requires a supported CPU and -smp 1");
+        return -EINVAL;
+    }
+    if (!tcg_cache_configure(&s->cache, &err)) {
+        error_report_err(err);
+        return -EINVAL;
+    }
+    if (s->cache.enabled) {
+        s->mttcg_enabled = ON_OFF_AUTO_OFF;
+    }
 
     switch (s->mttcg_enabled) {
     case ON_OFF_AUTO_AUTO:
@@ -257,6 +285,46 @@ static void tcg_set_one_insn_per_tb(Object *obj, bool value, Error **errp)
     qatomic_set(&one_insn_per_tb, value);
 }
 
+#ifndef CONFIG_USER_ONLY
+static bool tcg_get_cache_sim(Object *obj, Error **errp)
+{
+    return TCG_STATE(obj)->cache.enabled;
+}
+
+static void tcg_set_cache_sim(Object *obj, bool value, Error **errp)
+{
+    TCG_STATE(obj)->cache.enabled = value;
+}
+
+static char *tcg_get_seu_target(Object *obj, Error **errp)
+{
+    return g_strdup(TCG_STATE(obj)->cache.target);
+}
+
+static void tcg_set_seu_target(Object *obj, const char *value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+
+    g_free(s->cache.target);
+    s->cache.target = g_strdup(value);
+}
+
+static void tcg_cache_visit_uint(Object *obj, Visitor *v, const char *name,
+                                  void *opaque, Error **errp)
+{
+    const size_t *offset = opaque;
+    char *config = (char *)&TCG_STATE(obj)->cache;
+    uint64_t *value = (uint64_t *)(config + *offset);
+
+    visit_type_uint64(v, name, value, errp);
+}
+
+static void tcg_accel_finalize(Object *obj)
+{
+    g_free(TCG_STATE(obj)->cache.target);
+}
+#endif
+
 static void tcg_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelClass *ac = ACCEL_CLASS(oc);
@@ -266,6 +334,39 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
     ac->cpu_common_unrealize = tcg_exec_unrealizefn;
     ac->get_stats = tcg_get_stats;
     ac->allowed = &tcg_allowed;
+
+#ifndef CONFIG_USER_ONLY
+    static struct {
+        const char *name;
+        size_t offset;
+    } properties[] = {
+        { "seu-insn", offsetof(TCGCacheConfig, insn) },
+        { "seu-pc", offsetof(TCGCacheConfig, pc) },
+        { "seu-pc-occ", offsetof(TCGCacheConfig, pc_occ) },
+        { "seu-paddr", offsetof(TCGCacheConfig, paddr) },
+        { "seu-set", offsetof(TCGCacheConfig, set) },
+        { "seu-way", offsetof(TCGCacheConfig, way) },
+        { "seu-byte", offsetof(TCGCacheConfig, byte) },
+        { "seu-bit", offsetof(TCGCacheConfig, bit) },
+        { "l1d-sets", offsetof(TCGCacheConfig, sets[TCG_CACHE_L1D]) },
+        { "l1d-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L1D]) },
+        { "l1i-sets", offsetof(TCGCacheConfig, sets[TCG_CACHE_L1I]) },
+        { "l1i-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L1I]) },
+        { "l2-sets", offsetof(TCGCacheConfig, sets[TCG_CACHE_L2]) },
+        { "l2-ways", offsetof(TCGCacheConfig, ways[TCG_CACHE_L2]) },
+    };
+
+    object_class_property_add_bool(oc, "cache-sim", tcg_get_cache_sim,
+                                   tcg_set_cache_sim);
+    object_class_property_add_str(oc, "seu-target", tcg_get_seu_target,
+                                  tcg_set_seu_target);
+    for (size_t i = 0; i < ARRAY_SIZE(properties); i++) {
+        object_class_property_add(oc, properties[i].name, "uint64",
+                                  &uint64_type_info, tcg_cache_visit_uint,
+                                  tcg_cache_visit_uint, NULL,
+                                  &properties[i].offset);
+    }
+#endif
 
     object_class_property_add_str(oc, "thread",
                                   tcg_get_thread,
@@ -295,6 +396,9 @@ static const TypeInfo tcg_accel_type = {
     .instance_init = tcg_accel_instance_init,
     .class_init = tcg_accel_class_init,
     .instance_size = sizeof(TCGState),
+#ifndef CONFIG_USER_ONLY
+    .instance_finalize = tcg_accel_finalize,
+#endif
 };
 module_obj(TYPE_TCG_ACCEL);
 

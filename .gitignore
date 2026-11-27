@@ -21,3 +21,6 @@ GTAGS
 *.swp
 *.patch
 *.gcov
+.dev/
+.agents/
+skills-lock.json

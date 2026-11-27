@@ -1817,6 +1817,92 @@
   'features': [ 'unstable' ] }
 
 ##
+# @x-query-cache:
+#
+# Query the experimental TCG cache geometry and counters.
+#
+# Features:
+#
+# @unstable: This command is meant for debugging.
+#
+# Returns: Cache geometry and counters.
+#
+# Since: 11.2
+##
+{ 'command': 'x-query-cache',
+  'returns': 'HumanReadableText',
+  'if': 'CONFIG_TCG',
+  'features': [ 'unstable' ] }
+
+##
+# @x-cache-inspect-line:
+#
+# Show a physical cache line in RAM and in each simulated cache.
+#
+# A resident line selects its CPU address space.  If no line is
+# resident, the RAM backing must be unique.  Multiple resident address
+# spaces are ambiguous.  Distinct RAM backings for a nonresident line
+# are also ambiguous.
+#
+# @paddr: Guest physical address within the line.
+#
+# Features:
+#
+# @unstable: This command is meant for debugging.
+#
+# Returns: Cache line state and bytes.
+#
+# Since: 11.2
+##
+{ 'command': 'x-cache-inspect-line',
+  'data': { 'paddr': 'uint64' },
+  'returns': 'HumanReadableText',
+  'if': 'CONFIG_TCG',
+  'features': [ 'unstable' ] }
+
+##
+# @x-cache-inject-bitflip:
+#
+# Flip one bit in a resident simulated cache line.
+#
+# Address-space selection and ambiguity follow `x-cache-inspect-line`.
+#
+# @cache: Cache level (l1d, l1i, or l2).
+#
+# @paddr: Guest physical address within the line.
+#
+# @byte: Byte offset from the start of the line.
+#
+# @bit: Bit offset within the selected byte.
+#
+# Features:
+#
+# @unstable: This command is meant for debugging.
+#
+# Since: 11.2
+##
+{ 'command': 'x-cache-inject-bitflip',
+  'data': { 'cache': 'str', 'paddr': 'uint64',
+            'byte': 'uint64', 'bit': 'uint64' },
+  'if': 'CONFIG_TCG',
+  'features': [ 'unstable' ] }
+
+##
+# @x-cache-flush:
+#
+# Write back dirty simulated cache lines and invalidate the hierarchy.
+#
+# Features:
+#
+# @unstable: This command is meant for debugging.
+#
+# Since: 11.2
+##
+{ 'command': 'x-cache-flush',
+  'if': 'CONFIG_TCG',
+  'features': [ 'unstable' ] }
+
+##
 # @x-query-numa:
 #     Query NUMA topology information
 #

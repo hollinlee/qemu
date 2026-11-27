@@ -33,6 +33,12 @@ struct TCGCPUOps {
      */
     bool mttcg_supported;
 
+#ifndef CONFIG_USER_ONLY
+    /* Classify a translated access for the experimental cache model. */
+    bool (*cache_sim_cacheable)(CPUState *cpu, CPUTLBEntryFull *full,
+                                MMUAccessType type);
+#endif
+
     /**
      * @precise_smc: Stores which modify code within the current TB force
      *               the TB to exit; the next executed instruction will see

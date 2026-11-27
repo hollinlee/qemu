@@ -7,6 +7,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "accel/tcg/cache-sim.h"
 #include "qemu/log.h"
 #include "qemu/range.h"
 #include "qemu/main-loop.h"
@@ -83,6 +84,8 @@ typedef struct S1Translate {
     uint8_t in_prot_check;
     /* Cached EffectiveHCR_EL2_NVx() bit */
     bool in_nv1;
+    bool cacheable_walk;
+    bool out_cacheable;
     bool out_rw;
     bool out_be;
     ARMSecuritySpace out_space;
@@ -90,6 +93,9 @@ typedef struct S1Translate {
     hwaddr out_phys;
     void *out_host;
 } S1Translate;
+
+static ARMCacheAttrs combine_cacheattrs(uint64_t hcr,
+                                        ARMCacheAttrs s1, ARMCacheAttrs s2);
 
 static bool get_phys_addr_nogpc(CPUARMState *env, S1Translate *ptw,
                                 vaddr address,
@@ -728,6 +734,7 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
     uint8_t pte_attrs;
 
     ptw->out_virt = addr;
+    ptw->out_cacheable = ptw->cacheable_walk;
 
     if (unlikely(ptw->in_debug)) {
         /*
@@ -792,6 +799,14 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
             fi->s1ns = fault_s1ns(ptw->cur_space, s2_mmu_idx);
             return false;
         }
+        if (ptw->out_cacheable) {
+            /* Model an already cacheable S1 walk as Normal WB, RWA. */
+            ARMCacheAttrs s1 = { .attrs = 0xff };
+            ARMCacheAttrs s2 = { .attrs = pte_attrs, .is_s2_format = true };
+            ARMCacheAttrs combined = combine_cacheattrs(hcr, s1, s2);
+
+            ptw->out_cacheable = arm_mair_normal_cacheable(combined.attrs);
+        }
     }
 
     ptw->out_be = regime_translation_big_endian(env, mmu_idx);
@@ -809,6 +824,24 @@ static bool S1_ptw_translate(CPUARMState *env, S1Translate *ptw,
     return false;
 }
 
+static bool arm_cache_ptw(CPUARMState *env, S1Translate *ptw, void *buf,
+                           size_t len, bool write)
+{
+#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+    if (tcg_cache_sim_enabled() && !ptw->in_debug && ptw->out_host) {
+        MemTxAttrs attrs = {
+            .space = ptw->out_space,
+            .secure = arm_space_is_secure(ptw->out_space),
+        };
+
+        return tcg_cache_access(env_cpu(env), ptw->out_phys, attrs,
+                                TCG_CACHE_L1D, buf, len, write,
+                                ptw->out_cacheable);
+    }
+#endif
+    return false;
+}
+
 /* All loads done in the course of a page table walk go through here. */
 static uint32_t arm_ldl_ptw(CPUARMState *env, S1Translate *ptw,
                             ARMMMUFaultInfo *fi)
@@ -817,6 +850,9 @@ static uint32_t arm_ldl_ptw(CPUARMState *env, S1Translate *ptw,
     void *host = ptw->out_host;
     uint32_t data;
 
+    if (arm_cache_ptw(env, ptw, &data, sizeof(data), false)) {
+        return ptw->out_be ? be32_to_cpu(data) : le32_to_cpu(data);
+    }
     if (likely(host)) {
         /* Page tables are in RAM, and we have the host address. */
         data = qatomic_read((uint32_t *)host);
@@ -855,6 +891,9 @@ static uint64_t arm_ldq_ptw(CPUARMState *env, S1Translate *ptw,
     void *host = ptw->out_host;
     uint64_t data;
 
+    if (arm_cache_ptw(env, ptw, &data, sizeof(data), false)) {
+        return ptw->out_be ? be64_to_cpu(data) : le64_to_cpu(data);
+    }
     if (likely(host)) {
         /* Page tables are in RAM, and we have the host address. */
         data = qatomic_read((uint64_t *)host);
@@ -990,6 +1029,17 @@ static uint64_t arm_casq_ptw(CPUARMState *env, uint64_t old_val,
 
         /* In case CAS mismatches and we loop, remember writability. */
         ptw->out_rw = true;
+    }
+
+    uint64_t bytes;
+
+    if (arm_cache_ptw(env, ptw, &bytes, sizeof(bytes), false)) {
+        cur_val = ptw->out_be ? be64_to_cpu(bytes) : le64_to_cpu(bytes);
+        if (cur_val == old_val) {
+            bytes = ptw->out_be ? cpu_to_be64(new_val) : cpu_to_le64(new_val);
+            arm_cache_ptw(env, ptw, &bytes, sizeof(bytes), true);
+        }
+        return cur_val;
     }
 
     if (ptw->out_be) {
@@ -2059,6 +2109,14 @@ static bool get_phys_addr_lpae(CPUARMState *env, S1Translate *ptw,
      * implement any ASID-like capability so we can ignore it (instead
      * we will always flush the TLB any time the ASID is changed).
      */
+    if (tcg_cache_sim_enabled()) {
+        /* IRGN and ORGN are in the same positions in VTCR and TCR. */
+        unsigned shift = 8 + 16 * param.select;
+
+        ptw->cacheable_walk = (regime_sctlr(env, mmu_idx) & SCTLR_C) &&
+                              extract64(tcr, shift, 2) &&
+                              extract64(tcr, shift + 2, 2);
+    }
     ttbr = regime_ttbr(env, mmu_idx, param.select);
 
     /*
@@ -3616,6 +3674,7 @@ static bool get_phys_addr_disabled(CPUARMState *env,
     ARMMMUIdx mmu_idx = ptw->in_mmu_idx;
     uint8_t memattr = 0x00;    /* Device nGnRnE */
     uint8_t shareability = 0;  /* non-shareable */
+    unsigned prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
     int r_el;
 
     switch (mmu_idx) {
@@ -3685,6 +3744,16 @@ static bool get_phys_addr_disabled(CPUARMState *env,
             }
         }
         if (memattr == 0) {
+            /*
+             * With cache simulation, keep the fetch and data translations
+             * separate when their attributes are derived from access_type.
+             * The soft TLB stores one set of attributes per entry.
+             */
+            if (tcg_cache_sim_enabled() && !ptw->in_at &&
+                arm_el_is_aa64(env, r_el)) {
+                prot = access_type == MMU_INST_FETCH ? PAGE_EXEC
+                                                    : PAGE_READ | PAGE_WRITE;
+            }
             if (access_type == MMU_INST_FETCH) {
                 if (regime_sctlr(env, mmu_idx) & SCTLR_I) {
                     memattr = 0xee;  /* Normal, WT, RA, NT */
@@ -3699,7 +3768,7 @@ static bool get_phys_addr_disabled(CPUARMState *env,
     }
 
     result->f.phys_addr = address;
-    result->f.prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
+    result->f.prot = prot;
     result->f.lg_page_size = TARGET_PAGE_BITS;
     result->cacheattrs.shareability = shareability;
     result->cacheattrs.attrs = memattr;
